@@ -164,15 +164,24 @@ pub(crate) struct PopoverColors {
     pub(crate) active: ThemeColor,
 }
 
-/// Popovers and dropdown menus sit on `surface-secondary` with a `border-secondary` edge and
-/// secondary interaction fills in both themes (`CSS.md` Section 6).
+/// The light theme's floating layers sit on `surface-primary` with a `border-primary` edge,
+/// keeping `surface-secondary` for secondary buttons and inputs; the dark theme's sit on
+/// `surface-secondary` with a `border-secondary` edge.
 pub(crate) const fn popover_colors(theme: &AerisTheme) -> PopoverColors {
     let colors = &theme.colors;
-    PopoverColors {
-        fill: colors.surface_secondary,
-        border: colors.border_secondary,
-        hover: colors.hover_bg_secondary,
-        active: colors.active_bg_secondary,
+    match theme.mode {
+        ThemeMode::Light => PopoverColors {
+            fill: colors.surface_primary,
+            border: colors.border_primary,
+            hover: colors.hover_bg,
+            active: colors.active_bg,
+        },
+        ThemeMode::Dark => PopoverColors {
+            fill: colors.surface_secondary,
+            border: colors.border_secondary,
+            hover: colors.hover_bg_secondary,
+            active: colors.active_bg_secondary,
+        },
     }
 }
 
@@ -281,18 +290,25 @@ mod tests {
     }
 
     #[test]
-    fn floating_layers_sit_on_secondary_in_both_themes() {
-        for theme in [AerisTheme::light(), AerisTheme::dark()] {
+    fn floating_layers_sit_on_primary_in_light_and_secondary_in_dark() {
+        let light = AerisTheme::light();
+        let dark = AerisTheme::dark();
+        for (theme, fill, border) in [
+            (
+                light,
+                light.colors.surface_primary,
+                light.colors.border_primary,
+            ),
+            (
+                dark,
+                dark.colors.surface_secondary,
+                dark.colors.border_secondary,
+            ),
+        ] {
             let mut layer = popover_surface(gpui::div(), &theme, gpui::px(6.0));
             let style = layer.style();
-            assert_eq!(
-                style.background,
-                Some(gpui_color(theme.colors.surface_secondary).into())
-            );
-            assert_eq!(
-                style.border_color,
-                Some(gpui_color(theme.colors.border_secondary))
-            );
+            assert_eq!(style.background, Some(gpui_color(fill).into()));
+            assert_eq!(style.border_color, Some(gpui_color(border)));
             assert_eq!(style.box_shadow, None);
             assert_eq!(
                 style.border_widths.top,

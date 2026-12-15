@@ -3295,10 +3295,15 @@ mod timeframe_input {
                 viewport.right() - placeholder.right() >= px(15.0),
                 "window {width}, viewport {viewport:?}, new tab {placeholder:?}, first {first:?}"
             );
-            assert_eq!(first.size.width, second.size.width);
-            assert_eq!(first.size.width, placeholder.size.width);
             assert!(first.right() <= second.left() && second.right() <= placeholder.left());
-            assert_eq!(first.size.width < px(224.0), width < 1000.0);
+            assert!(
+                first.size.width >= px(super::super::terminal_view::WORKSPACE_TAB_MIN_WIDTH)
+                    && first.size.width <= px(super::super::terminal_view::WORKSPACE_TAB_MAX_WIDTH)
+            );
+            assert!(
+                placeholder.size.width < px(160.0),
+                "compact new-tab placeholder should fit its label: {placeholder:?}"
+            );
         }
     }
 

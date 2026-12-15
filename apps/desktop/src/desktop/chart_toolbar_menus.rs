@@ -353,7 +353,7 @@ impl ChromeOverlaySurface {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChromeOverlaySurface {
-    /// The content is one or more `MenuPanel`s that draw their own `surface-secondary` surface.
+    /// The content is one or more `MenuPanel`s that draw their own `popover_surface` surface.
     Frameless,
     /// Full searchable menus and workspace overlays (Symbol menu, Indicator menu, Accounts):
     /// the primary `surface` with a 1px `border` edge.

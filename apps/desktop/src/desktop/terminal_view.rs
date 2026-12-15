@@ -1107,33 +1107,79 @@ fn workspace_add_button(
         })
 }
 
-/// A tab on the terminal shows its active chart's exchange mark, instrument and daily change;
-/// a tab on another page shows that page. Either is marked while its layout has unsaved changes.
-fn workspace_tab_content(
+struct WorkspaceTabQuoteSpec {
+    price: Option<String>,
+    change: Option<String>,
+    direction: Option<std::cmp::Ordering>,
+    change_color: ThemeColor,
+}
+
+enum WorkspaceTabLead {
+    Provider(ProviderId),
+    Page(super::market_screener::AppView),
+}
+
+struct WorkspaceTabSpec {
+    label: String,
+    aria_label: String,
+    lead: WorkspaceTabLead,
+    unsaved: bool,
+    quote: Option<WorkspaceTabQuoteSpec>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct WorkspaceTabMeasurements {
+    natural_width: f32,
+    min_width_for_price: f32,
+    min_width_for_change: f32,
+}
+
+#[derive(Clone, Copy)]
+struct TabContentWidths {
+    icon: Option<f32>,
+    label: f32,
+    marker: Option<f32>,
+    direction: Option<f32>,
+    price: Option<f32>,
+    change: Option<f32>,
+    close: Option<f32>,
+    border_width: f32,
+}
+
+/// A tab on the terminal shows its active chart's exchange mark, instrument, live price and daily
+/// change; a tab on another page shows that page. Either is marked while its layout has unsaved
+/// changes.
+fn workspace_tab_spec(
     workspace: &WorkspaceTab,
     page: super::market_screener::AppView,
     unsaved: bool,
-    width: f32,
     state: &WorkspaceTabBarState<'_>,
     cx: &App,
-) -> (String, String, Div, Option<String>) {
+) -> WorkspaceTabSpec {
     let theme = &state.theme;
-    let market_summaries = state.market_summaries;
     if page != super::market_screener::AppView::Terminal {
-        return workspace_tab_page_content(page, unsaved, theme);
+        return workspace_tab_page_spec(page, unsaved);
     }
     let surface = workspace.panes[workspace.active_pane].surface.read(cx);
     let label = terminal_instrument_label(surface);
     let summary = (!surface.showing_superseded_series())
         .then(|| {
             surface.product.as_ref().and_then(|instrument| {
-                market_summaries.get(&MarketSummaryKey::from_instrument(instrument))
+                state
+                    .market_summaries
+                    .get(&MarketSummaryKey::from_instrument(instrument))
             })
         })
         .flatten();
     let values = summary.map_or_else(MarketSummaryValues::default, MarketSummaryEntry::values);
-    let change_label = workspace_tab_change_label(values);
-    let aria_label = workspace_tab_aria_label(&label, unsaved, change_label.as_deref());
+    let price = summary.and_then(|entry| workspace_tab_price_label(values, &entry.instrument));
+    let change = workspace_tab_change_label(values);
+    let aria_label =
+        workspace_tab_aria_label(&label, unsaved, price.as_deref(), change.as_deref());
+    let direction = values
+        .change
+        .map(|value| value.cmp(&0))
+        .filter(|ordering| *ordering != std::cmp::Ordering::Equal);
     let change_color =
         values
             .change
@@ -1142,45 +1188,58 @@ fn workspace_tab_content(
                 std::cmp::Ordering::Greater => theme.colors.text_positive,
                 std::cmp::Ordering::Equal => theme.colors.text_secondary,
             });
-    let content = div()
-        .flex_1()
-        .min_w_0()
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .gap_1()
-        .child(symbol_menu::provider_exchange_mark(
-            surface.provider,
+    let quote = (price.is_some() || change.is_some()).then_some(WorkspaceTabQuoteSpec {
+        price,
+        change,
+        direction,
+        change_color,
+    });
+    WorkspaceTabSpec {
+        label,
+        aria_label,
+        lead: WorkspaceTabLead::Provider(surface.provider),
+        unsaved,
+        quote,
+    }
+}
+
+fn workspace_tab_page_spec(
+    page: super::market_screener::AppView,
+    unsaved: bool,
+) -> WorkspaceTabSpec {
+    let label = page.label().to_string();
+    let aria_label = workspace_tab_aria_label(&label, unsaved, None, None);
+    WorkspaceTabSpec {
+        label,
+        aria_label,
+        lead: WorkspaceTabLead::Page(page),
+        unsaved,
+        quote: None,
+    }
+}
+
+fn workspace_tab_visual(
+    spec: WorkspaceTabSpec,
+    measurements: WorkspaceTabMeasurements,
+    width: f32,
+    theme: &AerisTheme,
+) -> WorkspaceTabVisual {
+    let lead_icon = match spec.lead {
+        WorkspaceTabLead::Provider(provider) => symbol_menu::provider_exchange_mark(
+            provider,
             px(WORKSPACE_TAB_EXCHANGE_GLYPH),
             false,
             &theme.colors,
-        ))
-        .child(div().min_w_0().truncate().child(label.clone()))
-        .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)))
-        .children(
-            change_label
-                .clone()
-                .filter(|_| width >= 176.0)
-                .map(|change| {
-                    div()
-                        .flex_none()
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .map(numeric_text)
-                        .text_color(gpui_color(change_color))
-                        .child(change)
-                }),
-        );
-    (label, aria_label, content, change_label)
-}
-
-fn workspace_tab_page_content(
-    page: super::market_screener::AppView,
-    unsaved: bool,
-    theme: &AerisTheme,
-) -> (String, String, Div, Option<String>) {
-    let label = page.label().to_string();
-    let aria_label = workspace_tab_aria_label(&label, unsaved, None);
+        )
+        .into_any_element(),
+        WorkspaceTabLead::Page(page) => header_icon(page.icon())
+            .with_size(px(WORKSPACE_TAB_EXCHANGE_GLYPH))
+            .color(gpui_color(theme.colors.text_secondary))
+            .into_any_element(),
+    };
+    let quote = spec
+        .quote
+        .and_then(|quote| workspace_tab_quote(quote, measurements, width));
     let content = div()
         .flex_1()
         .min_w_0()
@@ -1188,36 +1247,345 @@ fn workspace_tab_page_content(
         .flex()
         .items_center()
         .gap_1()
-        .child(
-            header_icon(page.icon())
-                .with_size(px(WORKSPACE_TAB_EXCHANGE_GLYPH))
-                .color(gpui_color(theme.colors.text_secondary)),
-        )
-        .child(div().min_w_0().truncate().child(label.clone()))
-        .children(unsaved.then(|| layouts_view::unsaved_layout_dot(theme)));
-    (label, aria_label, content, None)
+        .child(lead_icon)
+        .child(div().min_w_0().truncate().child(spec.label.clone()))
+        .children(spec.unsaved.then(|| layouts_view::unsaved_layout_dot(theme)))
+        .children(quote);
+    (spec.label, spec.aria_label, content)
 }
 
-// Allocate the same space to every page. Symbols and live quotes never move hit targets.
-fn workspace_tab_width(available: f32, count: usize) -> f32 {
+fn workspace_tab_direction_triangle(
+    direction: std::cmp::Ordering,
+    color: ThemeColor,
+) -> impl IntoElement {
+    let up = direction == std::cmp::Ordering::Greater;
+    gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let left = f32::from(bounds.left());
+            let right = f32::from(bounds.right());
+            let top = f32::from(bounds.top());
+            let bottom = f32::from(bounds.bottom());
+            let mid_x = f32::midpoint(left, right);
+            let mut path = gpui::PathBuilder::fill();
+            if up {
+                path.move_to(gpui::point(px(mid_x), px(top)));
+                path.line_to(gpui::point(px(right), px(bottom)));
+                path.line_to(gpui::point(px(left), px(bottom)));
+            } else {
+                path.move_to(gpui::point(px(left), px(top)));
+                path.line_to(gpui::point(px(right), px(top)));
+                path.line_to(gpui::point(px(mid_x), px(bottom)));
+            }
+            path.close();
+            if let Ok(built) = path.build() {
+                window.paint_path(built, gpui_color(color));
+            }
+        },
+    )
+    .flex_none()
+    .w(px(WORKSPACE_TAB_DIRECTION_WIDTH))
+    .h(px(WORKSPACE_TAB_DIRECTION_HEIGHT))
+}
+
+fn workspace_tab_quote(
+    quote: WorkspaceTabQuoteSpec,
+    measurements: WorkspaceTabMeasurements,
+    width: f32,
+) -> Option<Div> {
+    let price = quote
+        .price
+        .filter(|_| width >= measurements.min_width_for_price);
+    let change = quote
+        .change
+        .filter(|_| width >= measurements.min_width_for_change);
+    if price.is_none() && change.is_none() {
+        return None;
+    }
+    let direction = quote.direction;
+    let change_color = quote.change_color;
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .ml(px(WORKSPACE_TAB_QUOTE_LEAD_MARGIN))
+            .children(price.map(|price| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(WORKSPACE_TAB_DIRECTION_GAP))
+                    .children(direction.map(|dir| {
+                        workspace_tab_direction_triangle(dir, change_color)
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .whitespace_nowrap()
+                            .map(numeric_text)
+                            .child(price),
+                    )
+            }))
+            .children(change.map(|change| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .whitespace_nowrap()
+                    .map(numeric_text)
+                    .text_color(gpui_color(change_color))
+                    .child(change)
+            })),
+    )
+}
+
+pub(super) const WORKSPACE_TAB_MIN_WIDTH: f32 = 88.0;
+pub(super) const WORKSPACE_TAB_MAX_WIDTH: f32 = 300.0;
+const WORKSPACE_TAB_HORIZONTAL_PADDING: f32 = 12.0;
+const WORKSPACE_TAB_COMPACT_PADDING: f32 = 6.0;
+const WORKSPACE_TAB_COMPACT_PADDING_THRESHOLD: f32 = 96.0;
+const WORKSPACE_TAB_CONTENT_GAP: f32 = 4.0;
+const WORKSPACE_TAB_QUOTE_LEAD_MARGIN: f32 = 2.0;
+const WORKSPACE_TAB_DIRECTION_WIDTH: f32 = 7.0;
+const WORKSPACE_TAB_DIRECTION_HEIGHT: f32 = 6.0;
+const WORKSPACE_TAB_DIRECTION_GAP: f32 = 3.0;
+const WORKSPACE_TAB_MIN_LABEL_WIDTH: f32 = 44.0;
+const WORKSPACE_TAB_LAYOUT_CUSHION: f32 = 2.0;
+
+fn workspace_tab_horizontal_padding(width: f32) -> f32 {
+    if width < WORKSPACE_TAB_COMPACT_PADDING_THRESHOLD {
+        WORKSPACE_TAB_COMPACT_PADDING
+    } else {
+        WORKSPACE_TAB_HORIZONTAL_PADDING
+    }
+}
+
+fn measure_tab_text(window: &Window, text: &str, size_rems: f32, numeric: bool) -> f32 {
+    let mut font = gpui::font(if numeric {
+        aeris_design_system::platform_numeric_font_family()
+    } else {
+        aeris_design_system::platform_font_family()
+    });
+    font.weight = platform_font_weight(TypographyRole::Emphasis);
+    if numeric {
+        font.features = native_ui::platform_tabular_numerals();
+    }
+    let size = px(f32::from(window.rem_size()) * size_rems);
+    f32::from(
+        window
+            .text_system()
+            .layout_line(
+                text,
+                size,
+                &[gpui::TextRun {
+                    len: text.len(),
+                    font,
+                    ..Default::default()
+                }],
+                None,
+            )
+            .width,
+    )
+}
+
+fn workspace_tab_measurements_from_widths(widths: TabContentWidths) -> WorkspaceTabMeasurements {
+    let mut chrome = widths.border_width * 2.0
+        + WORKSPACE_TAB_HORIZONTAL_PADDING * 2.0
+        + WORKSPACE_TAB_LAYOUT_CUSHION;
+    if let Some(icon) = widths.icon {
+        chrome += icon + WORKSPACE_TAB_CONTENT_GAP;
+    }
+    if let Some(marker) = widths.marker {
+        chrome += WORKSPACE_TAB_CONTENT_GAP + marker;
+    }
+    if let Some(close) = widths.close {
+        chrome += WORKSPACE_TAB_CONTENT_GAP + close;
+    }
+    let price_block = widths.price.map(|price| {
+        widths
+            .direction
+            .map_or(0.0, |dir| dir + WORKSPACE_TAB_DIRECTION_GAP)
+            + price
+    });
+    let quote_price_width = price_block.map_or(0.0, |price| {
+        WORKSPACE_TAB_CONTENT_GAP + WORKSPACE_TAB_QUOTE_LEAD_MARGIN + price
+    });
+    let quote_full_width = match (price_block, widths.change) {
+        (Some(_), Some(change)) => quote_price_width + WORKSPACE_TAB_CONTENT_GAP + change,
+        (Some(_), None) => quote_price_width,
+        (None, Some(change)) => {
+            WORKSPACE_TAB_CONTENT_GAP + WORKSPACE_TAB_QUOTE_LEAD_MARGIN + change
+        }
+        (None, None) => 0.0,
+    };
+    let natural_width = (chrome + widths.label + quote_full_width).ceil();
+    let min_label = widths.label.min(WORKSPACE_TAB_MIN_LABEL_WIDTH);
+    let min_width_for_price = (chrome + min_label + quote_price_width).ceil();
+    let min_width_for_change = (chrome + min_label + quote_full_width).ceil();
+    WorkspaceTabMeasurements {
+        natural_width,
+        min_width_for_price,
+        min_width_for_change,
+    }
+}
+
+fn measure_workspace_tab(
+    spec: &WorkspaceTabSpec,
+    show_close: bool,
+    border_width: f32,
+    window: &Window,
+) -> WorkspaceTabMeasurements {
+    let label = measure_tab_text(window, &spec.label, 0.875, false);
+    let price = spec
+        .quote
+        .as_ref()
+        .and_then(|quote| quote.price.as_deref())
+        .map(|price| measure_tab_text(window, price, 0.75, true));
+    let change = spec
+        .quote
+        .as_ref()
+        .and_then(|quote| quote.change.as_deref())
+        .map(|change| measure_tab_text(window, change, 0.75, true));
+    let direction = spec
+        .quote
+        .as_ref()
+        .and_then(|quote| quote.direction)
+        .map(|_| WORKSPACE_TAB_DIRECTION_WIDTH);
+    workspace_tab_measurements_from_widths(TabContentWidths {
+        icon: Some(WORKSPACE_TAB_EXCHANGE_GLYPH),
+        label,
+        marker: spec.unsaved.then_some(layouts_view::UNSAVED_LAYOUT_DOT_SIZE),
+        direction,
+        price,
+        change,
+        close: show_close.then_some(ButtonSize::Sm.logical_height()),
+        border_width,
+    })
+}
+
+fn measure_start_page_tab(border_width: f32, window: &Window) -> f32 {
+    let label = measure_tab_text(window, tr!(panels::NEW_TAB), 0.875, false);
+    workspace_tab_measurements_from_widths(TabContentWidths {
+        icon: None,
+        label,
+        marker: None,
+        direction: None,
+        price: None,
+        change: None,
+        close: Some(ButtonSize::Sm.logical_height()),
+        border_width,
+    })
+    .natural_width
+}
+
+fn available_tab_width_budget(available: f32, count: usize) -> f32 {
     let count = f32::from(u16::try_from(count.max(1)).unwrap_or(u16::MAX));
     let end = ButtonSize::Sm.logical_height() + 16.0;
-    let space = available
+    (available
         - 2.0 * tab_strip::WORKSPACE_TAB_STRIP_PADDING_LEFT
         - end
-        - (count + 1.0) * tab_strip::WORKSPACE_TAB_GAP;
-    (space / count).floor().clamp(88.0, 224.0)
+        - (count + 1.0) * tab_strip::WORKSPACE_TAB_GAP)
+        .max(0.0)
+}
+
+/// Allocates compact, content-fitted widths across the open tabs. When every tab's natural
+/// width fits within `available`, each tab gets its natural width (clamped to
+/// `[WORKSPACE_TAB_MIN_WIDTH, WORKSPACE_TAB_MAX_WIDTH]`). When the strip is crowded, wider
+/// tabs shrink first (water-filling) until everything fits or reaches
+/// `WORKSPACE_TAB_MIN_WIDTH`, after which the strip scrolls horizontally.
+fn allocate_workspace_tab_widths(natural_widths: &[f32], available: f32) -> Vec<f32> {
+    if natural_widths.is_empty() {
+        return Vec::new();
+    }
+    let desired: Vec<f32> = natural_widths
+        .iter()
+        .map(|width| {
+            width
+                .ceil()
+                .clamp(WORKSPACE_TAB_MIN_WIDTH, WORKSPACE_TAB_MAX_WIDTH)
+        })
+        .collect();
+    let budget = available_tab_width_budget(available, desired.len());
+    let total: f32 = desired.iter().sum();
+    if total <= budget {
+        return desired;
+    }
+    let min_total = WORKSPACE_TAB_MIN_WIDTH
+        * f32::from(u16::try_from(desired.len()).unwrap_or(u16::MAX));
+    if budget <= min_total {
+        return vec![WORKSPACE_TAB_MIN_WIDTH; desired.len()];
+    }
+    let mut sorted = desired.clone();
+    sorted.sort_by(f32::total_cmp);
+    let mut remaining = budget;
+    let mut cap = WORKSPACE_TAB_MAX_WIDTH;
+    for (index, &width) in sorted.iter().enumerate() {
+        let left = f32::from(u16::try_from(sorted.len() - index).unwrap_or(u16::MAX));
+        let share = (remaining / left).floor();
+        if width <= share {
+            remaining -= width;
+        } else {
+            cap = share.max(WORKSPACE_TAB_MIN_WIDTH);
+            break;
+        }
+    }
+    desired.into_iter().map(|width| width.min(cap)).collect()
+}
+
+fn format_grouped_price(price: &str) -> String {
+    let (sign, rest) = price
+        .strip_prefix('-')
+        .map_or(("", price), |rest| ("-", rest));
+    let (integer, fraction) = rest
+        .split_once('.')
+        .map_or((rest, None), |(int, frac)| (int, Some(frac)));
+    if integer.len() <= 3 || !integer.is_ascii() {
+        return price.to_string();
+    }
+    let commas = (integer.len() - 1) / 3;
+    let mut formatted = String::with_capacity(price.len() + commas);
+    formatted.push_str(sign);
+    let first_group = integer.len() % 3;
+    let mut index = if first_group == 0 { 3 } else { first_group };
+    formatted.push_str(&integer[..index]);
+    while index < integer.len() {
+        formatted.push(',');
+        formatted.push_str(&integer[index..index + 3]);
+        index += 3;
+    }
+    if let Some(fraction) = fraction {
+        formatted.push('.');
+        formatted.push_str(fraction);
+    }
+    formatted
+}
+
+fn workspace_tab_price_label(
+    values: MarketSummaryValues,
+    instrument: &InstallProviderInstrument,
+) -> Option<String> {
+    values
+        .last
+        .map(|last| format_grouped_price(&market_summary_price(last, instrument)))
 }
 
 fn workspace_tab_change_label(values: MarketSummaryValues) -> Option<String> {
     values.change_percent.map(|value| format!("{value:+.2}%"))
 }
 
-fn workspace_tab_aria_label(label: &str, unsaved: bool, change: Option<&str>) -> String {
+fn workspace_tab_aria_label(
+    label: &str,
+    unsaved: bool,
+    price: Option<&str>,
+    change: Option<&str>,
+) -> String {
+    let label = price.map_or_else(|| label.to_string(), |price| format!("{label} {price}"));
     let label = if unsaved {
         tr!(panels::TAB_UNSAVED, label = label)
     } else {
-        label.to_string()
+        label
     };
     change.map_or_else(
         || label.clone(),
@@ -1245,17 +1613,17 @@ fn tab_chrome(state: &WorkspaceTabRenderState, tab_id: u64, width: f32) -> Tab {
         .flex()
         .items_center()
         .gap_1()
-        .px(px(if width < 144.0 { 4.0 } else { 12.0 }))
+        .px(px(workspace_tab_horizontal_padding(width)))
         .text_sm()
 }
 fn workspace_tab(
     terminal: &Entity<TerminalApp>,
     workspace: &WorkspaceTab,
     state: &WorkspaceTabRenderState,
-    visual: (String, String, Div, Option<String>),
+    visual: WorkspaceTabVisual,
     width: f32,
 ) -> AnyElement {
-    let (label, aria_label, content, _) = visual;
+    let (label, aria_label, content) = visual;
     let index = state.index;
     let drag_enabled = state.drag_enabled;
     let theme = state.theme;
@@ -1327,11 +1695,7 @@ fn workspace_tab_list() -> gpui::Stateful<Div> {
         .aria_orientation(Orientation::Horizontal)
         .tab_group()
 }
-fn workspace_tab_visuals(
-    state: &WorkspaceTabBarState<'_>,
-    width: f32,
-    cx: &App,
-) -> Vec<WorkspaceTabVisual> {
+fn workspace_tab_specs(state: &WorkspaceTabBarState<'_>, cx: &App) -> Vec<WorkspaceTabSpec> {
     state
         .workspaces
         .iter()
@@ -1343,11 +1707,11 @@ fn workspace_tab_visuals(
             } else {
                 workspace.page
             };
-            workspace_tab_content(workspace, page, unsaved, width, state, cx)
+            workspace_tab_spec(workspace, page, unsaved, state, cx)
         })
         .collect()
 }
-type WorkspaceTabVisual = (String, String, Div, Option<String>);
+type WorkspaceTabVisual = (String, String, Div);
 fn draggable_tab_list(
     terminal: &Entity<TerminalApp>,
     drag_widths: Vec<f32>,
@@ -1371,6 +1735,54 @@ fn draggable_tab_list(
             end_terminal.update(cx, |terminal, cx| terminal.end_workspace_drag(window, cx));
         })
 }
+struct WorkspaceTabStripLayout {
+    tab_widths: Vec<f32>,
+    start_page_width: f32,
+    visuals: Vec<WorkspaceTabVisual>,
+}
+
+fn layout_workspace_tabs(
+    state: &WorkspaceTabBarState<'_>,
+    close_drag_enabled: bool,
+    window: &Window,
+    cx: &App,
+) -> WorkspaceTabStripLayout {
+    let border_width = state.theme.dimensions.border_width;
+    let specs = workspace_tab_specs(state, cx);
+    let measurements: Vec<WorkspaceTabMeasurements> = specs
+        .iter()
+        .map(|spec| measure_workspace_tab(spec, close_drag_enabled, border_width, window))
+        .collect();
+    let mut natural_widths: Vec<f32> = measurements
+        .iter()
+        .map(|measured| measured.natural_width)
+        .collect();
+    if state.start_page.is_some() {
+        natural_widths.push(measure_start_page_tab(border_width, window));
+    }
+    let allocated = allocate_workspace_tab_widths(
+        &natural_widths,
+        f32::from(window.viewport_size().width - state.reserved_width),
+    );
+    let count = state.workspaces.len();
+    let tab_widths = allocated[..count].to_vec();
+    let start_page_width = allocated
+        .get(count)
+        .copied()
+        .unwrap_or(WORKSPACE_TAB_MIN_WIDTH);
+    let visuals = specs
+        .into_iter()
+        .zip(measurements)
+        .zip(&tab_widths)
+        .map(|((spec, measured), &width)| workspace_tab_visual(spec, measured, width, &state.theme))
+        .collect();
+    WorkspaceTabStripLayout {
+        tab_widths,
+        start_page_width,
+        visuals,
+    }
+}
+
 pub(super) fn workspace_tab_strip(
     terminal: &Entity<TerminalApp>,
     state: &WorkspaceTabBarState<'_>,
@@ -1381,12 +1793,11 @@ pub(super) fn workspace_tab_strip(
     let enabled = state.enabled;
     let theme = state.theme;
     let close_drag_enabled = workspace_tab_close_drag_enabled(workspaces.len());
-    let width = workspace_tab_width(
-        f32::from(window.viewport_size().width - state.reserved_width),
-        workspaces.len() + usize::from(state.start_page.is_some()),
-    );
-    let visuals = workspace_tab_visuals(state, width, cx);
-    let tab_widths = vec![width; workspaces.len()];
+    let WorkspaceTabStripLayout {
+        tab_widths,
+        start_page_width,
+        visuals,
+    } = layout_workspace_tabs(state, close_drag_enabled, window, cx);
     let selected_tab = (state.start_page != Some(true)).then_some(state.active);
     let drag_widths = tab_widths.clone();
     let tabs = workspaces
@@ -1419,7 +1830,7 @@ pub(super) fn workspace_tab_strip(
             state
                 .start_page
                 .filter(|_| enabled)
-                .map(|shown| start_page_tab(terminal, shown, width, &theme)),
+                .map(|shown| start_page_tab(terminal, shown, start_page_width, &theme)),
         );
     tab_strip_viewport(list)
         .children(
@@ -1515,7 +1926,7 @@ fn start_page_tab(
         .flex()
         .items_center()
         .gap_1()
-        .px(px(if width < 144.0 { 4.0 } else { 12.0 }))
+        .px(px(workspace_tab_horizontal_padding(width)))
         .text_sm()
         .aria_label(tr!(panels::NEW_TAB))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -1813,9 +2224,11 @@ mod tests {
     use aeris_design_system::AerisTheme;
 
     use super::{
-        MarketSummaryValues, workspace_tab_aria_label, workspace_tab_change_label,
-        workspace_tab_close_drag_enabled, workspace_tab_page_content, workspace_tab_surface_colors,
-        workspace_tab_width,
+        InstallProviderInstrument, MarketSummaryValues, TabContentWidths, WORKSPACE_TAB_MAX_WIDTH,
+        WORKSPACE_TAB_MIN_WIDTH, allocate_workspace_tab_widths, format_grouped_price,
+        workspace_tab_aria_label, workspace_tab_change_label, workspace_tab_close_drag_enabled,
+        workspace_tab_measurements_from_widths, workspace_tab_page_spec, workspace_tab_price_label,
+        workspace_tab_surface_colors,
     };
 
     #[test]
@@ -1843,45 +2256,88 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tab_stat_is_percentage_change_without_last_price() {
-        let change = workspace_tab_change_label(MarketSummaryValues {
-            last: Some(123_456),
-            change: Some(600),
-            change_percent: Some(6.0),
-        });
-        assert_eq!(change.as_deref(), Some("+6.00%"));
+    fn workspace_tab_stat_includes_grouped_last_price_and_percentage_change() {
+        let future = InstallProviderInstrument {
+            price_scale: 8,
+            price_increment: Some(25_000_000),
+            ..InstallProviderInstrument::default()
+        };
+        let values = MarketSummaryValues {
+            last: Some(2_615_025_000_000),
+            change: Some(16_000_000_000),
+            change_percent: Some(0.62),
+        };
+        let price = workspace_tab_price_label(values, &future);
+        let change = workspace_tab_change_label(values);
+        assert_eq!(price.as_deref(), Some("26,150.25"));
+        assert_eq!(change.as_deref(), Some("+0.62%"));
         assert_eq!(
-            workspace_tab_aria_label("Scalping", false, change.as_deref()),
-            "Scalping, change +6.00%"
+            workspace_tab_aria_label("MNQZ2026", false, price.as_deref(), change.as_deref()),
+            "MNQZ2026 26,150.25, change +0.62%"
         );
         assert_eq!(
-            workspace_tab_aria_label("Scalping", true, None),
+            workspace_tab_aria_label("Scalping", true, None, None),
             "Scalping, unsaved changes"
         );
+        assert_eq!(format_grouped_price("215.50"), "215.50");
+        assert_eq!(format_grouped_price("1000"), "1,000");
+        assert_eq!(format_grouped_price("1234567.89"), "1,234,567.89");
+        assert_eq!(format_grouped_price("-26150.25"), "-26,150.25");
+        assert_eq!(format_grouped_price("0.00125"), "0.00125");
     }
 
     #[test]
     fn a_tab_on_another_page_names_that_page_without_a_change() {
         use super::super::market_screener::AppView;
-        let theme = AerisTheme::dark();
         let page = AppView::Screener;
-        let (label, aria_label, _, change) = workspace_tab_page_content(page, true, &theme);
-        assert_eq!(label, page.label());
+        let spec = workspace_tab_page_spec(page, true);
+        assert_eq!(spec.label, page.label());
         assert_eq!(
-            aria_label,
-            workspace_tab_aria_label(page.label(), true, None)
+            spec.aria_label,
+            workspace_tab_aria_label(page.label(), true, None, None)
         );
-        assert_eq!(change, None);
+        assert!(spec.quote.is_none());
     }
 
     #[test]
-    fn tabs_share_the_row_and_shrink_before_scrolling() {
-        let one = workspace_tab_width(1200.0, 1);
-        assert_eq!(one, workspace_tab_width(1200.0, 4));
-        let crowded = workspace_tab_width(1200.0, 8);
-        assert!(crowded < one);
-        assert!(workspace_tab_width(1200.0, 9) < crowded);
-        assert!(crowded * 8.0 + 16.0 + 52.0 + 9.0 * 8.0 <= 1200.0);
-        assert_eq!(workspace_tab_width(400.0, 8), 88.0);
+    fn tabs_fit_their_content_compactly_and_shrink_when_crowded() {
+        let measured = workspace_tab_measurements_from_widths(TabContentWidths {
+            icon: Some(16.0),
+            label: 50.0,
+            marker: None,
+            direction: Some(7.0),
+            price: Some(54.0),
+            change: Some(38.0),
+            close: None,
+            border_width: 1.0,
+        });
+        assert!(measured.natural_width < 220.0);
+        assert!(measured.min_width_for_price < measured.min_width_for_change);
+        assert!(measured.min_width_for_change <= measured.natural_width);
+
+        // Plenty of room: each tab keeps its own compact content width (no dead blank tail).
+        let uncrowded = allocate_workspace_tab_widths(&[210.0, 128.0, 104.0], 1200.0);
+        assert_eq!(uncrowded, vec![210.0, 128.0, 104.0]);
+
+        // Moderate crowding: compact tabs stay intact while only the widest tab shrinks.
+        let squeezed = allocate_workspace_tab_widths(&[240.0, 128.0, 104.0], 500.0);
+        assert!(squeezed[0] < 240.0);
+        assert_eq!(squeezed[1], 128.0);
+        assert_eq!(squeezed[2], 104.0);
+
+        // Many equal tabs shrink together before hitting the scroll floor.
+        let crowded = allocate_workspace_tab_widths(&[230.0; 8], 1200.0);
+        assert!(crowded.iter().all(|&w| w < 230.0 && w > WORKSPACE_TAB_MIN_WIDTH));
+        assert!(crowded.iter().sum::<f32>() + 32.0 + 36.0 + 9.0 * 8.0 <= 1200.0);
+
+        // Extreme crowding floors at minimum width and caps oversized labels.
+        assert_eq!(
+            allocate_workspace_tab_widths(&[230.0; 8], 400.0),
+            vec![WORKSPACE_TAB_MIN_WIDTH; 8]
+        );
+        assert_eq!(
+            allocate_workspace_tab_widths(&[500.0, 60.0], 1200.0),
+            vec![WORKSPACE_TAB_MAX_WIDTH, WORKSPACE_TAB_MIN_WIDTH]
+        );
     }
 }
