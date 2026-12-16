@@ -1261,7 +1261,7 @@ pub mod builtins {
             let expected_runtime_bytes = state.runtime_bytes();
             let last = source.len() - 1;
             let mut visited_rows = 0_u64;
-            let started = web_time::Instant::now();
+            let started = std::time::Instant::now();
 
             for _ in 0..TAIL_REVISIONS {
                 source[last] += 1;

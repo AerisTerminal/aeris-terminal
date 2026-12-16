@@ -66,16 +66,7 @@ impl LanguagePreference {
 /// The operating system's display language, or English when it has no catalog.
 #[must_use]
 pub fn system_language() -> Language {
-    #[cfg(target_family = "wasm")]
-    {
-        web_sys::window()
-            .and_then(|window| window.navigator().language())
-            .map_or_default(|tag| Language::from_locale_tag(&tag))
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        sys_locale::get_locale().map_or_default(|tag| Language::from_locale_tag(&tag))
-    }
+    sys_locale::get_locale().map_or_default(|tag| Language::from_locale_tag(&tag))
 }
 
 #[cfg(test)]

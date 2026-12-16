@@ -2492,8 +2492,8 @@ impl StudyProjectStore {
         let hist_dir = self.project_dir(identifier)?.join(HISTORY_DIR_NAME);
         fs::create_dir_all(&hist_dir).map_err(|err| format!("create history dir failed: {err}"))?;
         let seq = BUILD_DIR_NONCE.fetch_add(1, Ordering::Relaxed);
-        let ts = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let name = format!("snap_{ts:012}_{seq:06}.rs");
         atomic_write(&hist_dir.join(&name), source.as_bytes())
@@ -3567,7 +3567,7 @@ fn wait_for_compiler(
     child: &mut std::process::Child,
     cancel_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<std::process::ExitStatus, Vec<StudyDiagnostic>> {
-    let started_at = web_time::Instant::now();
+    let started_at = std::time::Instant::now();
     loop {
         if cancel_flag.load(Ordering::Acquire) {
             return Err(build_error(
@@ -3968,31 +3968,6 @@ impl StudyBuildCoordinator {
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancel_flag = std::sync::Arc::clone(&cancel);
         let slot = std::sync::Arc::clone(&self.latest_outcome);
-        #[cfg(target_family = "wasm")]
-        {
-            if !cancel.load(std::sync::atomic::Ordering::Acquire) {
-                let diagnostics = validate_study_source_static(&source);
-                let source_sha256 = source_sha256_hex(&source);
-                let cancelled = cancel.load(std::sync::atomic::Ordering::Acquire);
-                let outcome = StudyBuildOutcome {
-                    job_id,
-                    identifier,
-                    source_sha256,
-                    diagnostics,
-                    cancelled,
-                };
-                if let Ok(mut guard) = slot.lock() {
-                    let should_replace = guard
-                        .as_ref()
-                        .is_none_or(|existing| outcome.job_id >= existing.job_id);
-                    if should_replace {
-                        *guard = Some(outcome);
-                    }
-                }
-            }
-            return job_id;
-        }
-        #[cfg(not(target_family = "wasm"))]
         let _ = std::thread::Builder::new()
             .name(format!("aeris-study-build-{job_id}"))
             .spawn(move || {
@@ -4088,8 +4063,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "aeris_study_store_test_{}_{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = fs::remove_dir_all(&root).ok();
@@ -4199,13 +4174,13 @@ mod tests {
         let mut coordinator = StudyBuildCoordinator::new();
         let (_, clean_src) = StudyProjectTemplate::StatelessOverlay.scaffold("user.bg", "BG");
         let job_id = coordinator.submit("user.bg".to_string(), clean_src);
-        let deadline = web_time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let outcome = loop {
             if let Some(outcome) = coordinator.take_outcome() {
                 break outcome;
             }
             assert!(
-                web_time::Instant::now() < deadline,
+                std::time::Instant::now() < deadline,
                 "background build job timed out"
             );
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -4224,8 +4199,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!(
             "aeris_study_cache_test_{}_{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = fs::remove_dir_all(&root).ok();
@@ -4664,8 +4639,8 @@ pub fn calculate_multi(
         let root = std::env::temp_dir().join(format!(
             "aeris_study_phase6_test_{}_{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = fs::remove_dir_all(&root).ok();
@@ -4824,8 +4799,8 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
         let root = std::env::temp_dir().join(format!(
             "aeris_study_restart_test_{}_{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = fs::remove_dir_all(&root).ok();
@@ -4845,7 +4820,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
             .source
             .clone();
 
-        let build_start = web_time::Instant::now();
+        let build_start = std::time::Instant::now();
         let artifact = compile_study_source_to_wasm(&src).expect("compiles to wasm");
         let build_elapsed = build_start.elapsed();
         assert!(
@@ -4876,7 +4851,7 @@ pub fn calculate(_o: &[f64], _h: &[f64], _l: &[f64], close: &[f64], _v: &[f64], 
 
         // Measure 1,000-bar wasmi execution latency on the restored artifact.
         let fixture = StudyPreviewFixture::generate(PreviewFixturePreset::Uptrend, 1_000, 60);
-        let exec_start = web_time::Instant::now();
+        let exec_start = std::time::Instant::now();
         let result = artifact
             .compiled
             .execute_columnar(&fixture.bars, StudySandboxLimits::default())
@@ -6890,8 +6865,8 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
         let root = std::env::temp_dir().join(format!(
             "aeris_cloud_study_store_test_{}_{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_nanos())
         ));
         let _ = fs::remove_dir_all(&root).ok();
@@ -7566,7 +7541,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             dirty_from: n - 1,
             ..full_meta
         };
-        let tick_started = web_time::Instant::now();
+        let tick_started = std::time::Instant::now();
         let mut tick_fuel_total = 0_u64;
         for _ in 0..100 {
             let r = plain_wave(&mut run, &fixture.bars, 1, &[], &tick_meta, &extras)
@@ -7605,7 +7580,7 @@ pub fn run(ctx: &mut super::Ctx<'_>) {
             dirty_from: bars.len(),
             ..full_meta.clone()
         };
-        let vp_started = web_time::Instant::now();
+        let vp_started = std::time::Instant::now();
         let mut vp_fuel_total = 0_u64;
         for step in 0..100 {
             if let Some(geom) = extras.viewport_geometry.as_mut() {

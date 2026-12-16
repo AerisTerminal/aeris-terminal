@@ -8,7 +8,6 @@ use crate::AccountService;
 use crate::account_service::SessionAuthError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-#[cfg(not(target_family = "wasm"))]
 use std::io::Read;
 use std::time::Duration;
 
@@ -292,7 +291,6 @@ const fn default_two() -> u32 {
 }
 
 /// Cloneable HTTPS client for Aeris Community & Private Scripts.
-#[cfg(not(target_family = "wasm"))]
 #[derive(Clone)]
 pub struct CommunityScriptsClient {
     account: AccountService,
@@ -300,73 +298,6 @@ pub struct CommunityScriptsClient {
     agent: ureq::Agent,
 }
 
-#[cfg(target_family = "wasm")]
-#[derive(Clone)]
-pub struct CommunityScriptsClient {
-    _account: AccountService,
-    _config: CommunityScriptsConfig,
-}
-
-#[cfg(target_family = "wasm")]
-impl CommunityScriptsClient {
-    #[must_use]
-    pub fn new(account: AccountService, config: CommunityScriptsConfig) -> Self {
-        Self {
-            _account: account,
-            _config: config,
-        }
-    }
-
-    pub fn list_public(
-        &self,
-        _query: &str,
-        _kind: Option<&str>,
-        _limit: usize,
-    ) -> Result<Vec<CloudScriptSummary>, CommunityScriptsError> {
-        Ok(Vec::new())
-    }
-
-    pub fn list_mine(&self) -> Result<Vec<CloudScriptSummary>, CommunityScriptsError> {
-        Ok(Vec::new())
-    }
-
-    pub fn publish_new(
-        &self,
-        _request: &PublishScriptRequest,
-    ) -> Result<CloudScriptSummary, CommunityScriptsError> {
-        Err(CommunityScriptsError::Unreachable)
-    }
-
-    pub fn publish_version(
-        &self,
-        _script_id: &str,
-        _request: &PublishVersionRequest,
-    ) -> Result<CloudScriptSummary, CommunityScriptsError> {
-        Err(CommunityScriptsError::Unreachable)
-    }
-
-    pub fn fetch_version(
-        &self,
-        _script_id: &str,
-        _version: u32,
-        _private: bool,
-    ) -> Result<CloudScriptBundle, CommunityScriptsError> {
-        Err(CommunityScriptsError::Unreachable)
-    }
-
-    pub fn check_updates(
-        &self,
-        _installed: &[CheckUpdatesItem],
-    ) -> Result<Vec<CloudScriptUpdate>, CommunityScriptsError> {
-        Ok(Vec::new())
-    }
-
-    pub fn delete_script(&self, _script_id: &str) -> Result<(), CommunityScriptsError> {
-        Err(CommunityScriptsError::Unreachable)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
 impl CommunityScriptsClient {
     #[must_use]
     pub fn new(account: AccountService, config: CommunityScriptsConfig) -> Self {
@@ -615,7 +546,6 @@ fn percent_encode(raw: &str) -> String {
     out
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn read_bounded_body(
     mut response: ureq::http::Response<ureq::Body>,
 ) -> Result<(u16, String), CommunityScriptsError> {
@@ -634,7 +564,6 @@ fn read_bounded_body(
     Ok((status, text))
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn parse_json_response<T: for<'de> Deserialize<'de>>(
     response: ureq::http::Response<ureq::Body>,
 ) -> Result<T, CommunityScriptsError> {
@@ -649,7 +578,6 @@ fn parse_json_response<T: for<'de> Deserialize<'de>>(
     serde_json::from_str(&text).map_err(|err| CommunityScriptsError::Decode(err.to_string()))
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn transport_error(error: ureq::Error) -> CommunityScriptsError {
     match error {
         ureq::Error::Timeout(_) => CommunityScriptsError::TimedOut,

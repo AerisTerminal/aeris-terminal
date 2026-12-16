@@ -10,25 +10,14 @@ mod plan;
 pub use plan::{PlanPolicy, plan_policy};
 
 use aeris_observability::diagnostic;
-#[cfg(not(target_family = "wasm"))]
 use std::{
     sync::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
-#[cfg(target_family = "wasm")]
-use std::{
-    sync::{
-        Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
-    },
-    time::Duration,
-};
-use web_time::Instant;
 
 use aeris_account_runtime::AccountService;
 use aeris_account_runtime::{
@@ -75,26 +64,15 @@ fn sign_in_required_for(data_root: Option<&aeris_platform_runtime::DataRootMode>
 ///
 /// Returns an error when the background browser worker cannot be started.
 pub fn open_manage_profile() -> Result<(), String> {
-    #[cfg(target_family = "wasm")]
-    {
-        if let Err(error) = aeris_platform_runtime::open_system_browser(MANAGE_PROFILE_URL) {
-            diagnostic!("Aeris profile browser open degraded: {error}");
-        }
-        Ok(())
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        std::thread::Builder::new()
-            .name("aeris-open-profile".to_string())
-            .spawn(|| {
-                if let Err(error) = aeris_platform_runtime::open_system_browser(MANAGE_PROFILE_URL)
-                {
-                    diagnostic!("Aeris profile browser open degraded: {error}");
-                }
-            })
-            .map(|_| ())
-            .map_err(|_| tr!(trading::PROFILE_OPEN_FAILED).to_string())
-    }
+    std::thread::Builder::new()
+        .name("aeris-open-profile".to_string())
+        .spawn(|| {
+            if let Err(error) = aeris_platform_runtime::open_system_browser(MANAGE_PROFILE_URL) {
+                diagnostic!("Aeris profile browser open degraded: {error}");
+            }
+        })
+        .map(|_| ())
+        .map_err(|_| tr!(trading::PROFILE_OPEN_FAILED).to_string())
 }
 
 /// Starts one runtime-owned login transaction and opens the returned
@@ -532,8 +510,8 @@ enum PollerEvent {
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn unix_millis() -> u64 {
-    web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |elapsed| {
             elapsed.as_millis().try_into().unwrap_or(u64::MAX)
         })
@@ -646,7 +624,6 @@ impl DesktopAccount {
         let (request_tx, request_rx) = mpsc::sync_channel(2);
         let (result_tx, result_rx) = mpsc::sync_channel(2);
         let poller_tx = result_tx.clone();
-        #[cfg(not(target_family = "wasm"))]
         std::thread::Builder::new()
             .name("aeris-account-client".to_string())
             .spawn(move || run_account_client_with(&request_rx, &result_tx, handle))
@@ -678,18 +655,10 @@ impl DesktopAccount {
         // The poller holds the session weakly: once every handle is dropped,
         // the worker's request queue closes and both threads exit.
         let poller = Arc::downgrade(&shared);
-        #[cfg(not(target_family = "wasm"))]
         std::thread::Builder::new()
             .name("aeris-account-poller".to_string())
             .spawn(move || run_account_poller(&poller, &result_rx, cadence))
             .map_err(|_| tr!(trading::ACCOUNT_CLIENT_START_FAILED).to_string())?;
-        #[cfg(target_family = "wasm")]
-        {
-            drop(cadence);
-            wasm_bindgen_futures::spawn_local(async move {
-                run_web_account_loop(poller, request_rx, result_tx, result_rx, handle).await;
-            });
-        }
         // Fetch engine state at startup so a restored session (or an
         // runtime expiry) reaches the UI on the first frames.
         queue_status(&shared);
@@ -934,7 +903,6 @@ impl DesktopAccount {
 /// Fetches run fast while a browser transaction is open and slowly when idle,
 /// so restored sessions and runtime expiry reach the UI without unnecessary
 /// runtime requests.
-#[cfg(not(target_family = "wasm"))]
 fn run_account_poller(
     shared: &Weak<AccountShared>,
     events: &Receiver<PollerEvent>,
@@ -959,36 +927,6 @@ fn run_account_poller(
             apply_account_response(&shared, response);
         }
         wait = tick(&shared);
-    }
-}
-
-#[cfg(target_family = "wasm")]
-async fn run_web_account_loop(
-    shared: Weak<AccountShared>,
-    requests: Receiver<AccountRequest>,
-    responses_tx: SyncSender<PollerEvent>,
-    events: Receiver<PollerEvent>,
-    handle: impl Fn(AccountRequest) -> AccountResponse,
-) {
-    while let Some(shared_arc) = shared.upgrade() {
-        while let Ok(request) = requests.try_recv() {
-            let response = handle(request);
-            drop(responses_tx.try_send(PollerEvent::Response(Box::new(response))));
-        }
-        loop {
-            match events.try_recv() {
-                Ok(PollerEvent::Response(response)) => {
-                    apply_account_response(&shared_arc, *response);
-                }
-                Ok(PollerEvent::Replan) => {}
-                Err(mpsc::TryRecvError::Empty) => break,
-                Err(mpsc::TryRecvError::Disconnected) => return,
-            }
-        }
-        let wait = tick(&shared_arc);
-        drop(shared_arc);
-        let delay_ms = wait.as_millis().min(50) as i32;
-        aeris_platform_runtime::sleep_ms(delay_ms.max(16)).await;
     }
 }
 
@@ -1419,8 +1357,7 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
-    use std::time::Duration;
-    use web_time::Instant;
+    use std::time::{Duration, Instant};
 
     /// Scripted fake runtime behind an isolated desktop session. The worker
     /// thread drives it exactly like production: Begin opens the browser
@@ -2603,8 +2540,7 @@ mod tests {
     fn stuck_requests_time_out_instead_of_blocking_forever() {
         use super::REQUEST_TIMEOUT;
         use std::sync::atomic::Ordering;
-        use std::time::Duration;
-        use web_time::Instant;
+        use std::time::{Duration, Instant};
 
         let session = DesktopAccount::spawn_with(inert_engine).expect("isolated session spawns");
         session.shared.pending.store(true, Ordering::Release);

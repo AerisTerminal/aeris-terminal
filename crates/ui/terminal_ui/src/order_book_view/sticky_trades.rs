@@ -1,9 +1,8 @@
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use aeris_market_data::AggressorTradeVolumes;
 

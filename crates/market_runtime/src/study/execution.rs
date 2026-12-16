@@ -22,9 +22,8 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 const CALCULATION_DEADLINE: Duration = Duration::from_millis(500);
 pub(super) const BUSY_DETAIL: &str =
@@ -120,7 +119,6 @@ struct Job {
 }
 
 pub(super) struct Executor {
-    #[cfg(not(target_family = "wasm"))]
     jobs: mpsc::SyncSender<Job>,
     submitted: Cell<u64>,
     finished: Arc<AtomicU64>,
@@ -130,19 +128,7 @@ pub(super) struct Executor {
 }
 
 impl Executor {
-    #[cfg(target_family = "wasm")]
-    pub(super) fn start() -> crate::market_service::MarketOpResult<Self> {
-        Ok(Self {
-            submitted: Cell::new(0),
-            finished: Arc::new(AtomicU64::new(0)),
-            turn_remaining: Cell::new(None),
-            #[cfg(test)]
-            wait_for_test_calculation: Cell::new(true),
-        })
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    pub(super) fn start() -> crate::market_service::MarketOpResult<Self> {
+    pub(super) fn start() -> Result<Self, String> {
         let (jobs, receiver) = mpsc::sync_channel::<Job>(1);
         let finished = Arc::new(AtomicU64::new(0));
         let worker_finished = Arc::clone(&finished);
@@ -192,6 +178,8 @@ impl Executor {
                         Err(_) => Err("native study panicked".into()),
                     };
                     worker_finished.fetch_add(1, Ordering::Release);
+                    // Completion must be visible before the reply wakes the caller: the next
+                    // calculation can otherwise reject a finished worker as still busy.
                     let _ = job.reply.try_send(result);
                 }
             })
@@ -220,66 +208,6 @@ impl Executor {
         self.finished.load(Ordering::Acquire) != self.submitted.get()
     }
 
-    #[cfg(target_family = "wasm")]
-    pub(super) fn calculate(
-        &self,
-        calculation: &NativeStudyCalculation<'_>,
-        mut outputs: Vec<StudyOutputBuffer>,
-        mut style_overlay: StudyStyleOverlay,
-        mut scene: StudySceneState,
-        states: (Option<NativeStudyState>, Option<NativeStudyState>),
-    ) -> Output {
-        if self.is_busy() {
-            return Err(BUSY_DETAIL.into());
-        }
-        let remaining = self.turn_remaining.get().unwrap_or(CALCULATION_DEADLINE);
-        if remaining.is_zero() {
-            return Err("study calculation deferred: coordinator turn budget exhausted".into());
-        }
-        let started = Instant::now();
-        let (mut state, mut intrabar_state) = states;
-        let mut alerts = Vec::new();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            let mut context = StudyExecutionContext {
-                settings: calculation.settings,
-                inputs: calculation.inputs,
-                live_inputs: calculation.live_inputs,
-                timeline: &calculation.timeline,
-                dirty: calculation.dirty,
-                meta: calculation.meta,
-                chart_context: calculation.chart_context,
-                outputs: &mut outputs,
-                style_overlay: &mut style_overlay,
-                scene: &mut scene,
-                alerts: &mut alerts,
-                state: state.as_mut(),
-                intrabar_state: intrabar_state.as_mut(),
-            };
-            if let Some(dynamic) = calculation.program.dynamic_calculate.as_ref() {
-                dynamic(&mut context)
-            } else {
-                (calculation.program.calculate)(&mut context)
-            }
-        }));
-        if self.turn_remaining.get().is_some() {
-            self.turn_remaining
-                .set(Some(remaining.saturating_sub(started.elapsed())));
-        }
-        match result {
-            Ok(Ok(())) => Ok(ExecutionOutput {
-                outputs,
-                style_overlay,
-                scene,
-                alerts,
-                state,
-                intrabar_state,
-            }),
-            Ok(Err(detail)) => Err(bounded_execution_detail(detail)),
-            Err(_) => Err("native study panicked".into()),
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
     pub(super) fn calculate(
         &self,
         calculation: &NativeStudyCalculation<'_>,

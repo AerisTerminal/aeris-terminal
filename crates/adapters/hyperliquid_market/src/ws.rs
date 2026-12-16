@@ -543,9 +543,8 @@ mod tests {
         use aeris_platform_runtime::{MarketSocket, MarketSocketEvent};
         use std::{
             sync::{Arc, atomic::AtomicBool},
-            time::Duration,
+            time::{Duration, Instant},
         };
-        use web_time::Instant;
         let stop = Arc::new(AtomicBool::new(false));
         let (mut socket, _) =
             MarketSocket::connect(crate::HYPERLIQUID_WS_URL, Duration::from_secs(10), &stop)

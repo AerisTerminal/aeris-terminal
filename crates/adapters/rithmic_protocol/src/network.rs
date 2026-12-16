@@ -11,10 +11,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tungstenite::{Connector, WebSocket, protocol::WebSocketConfig, stream::MaybeTlsStream};
-use web_time::Instant;
 
 const NETWORK_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const TCP_CONNECT_ATTEMPT_LIMIT: Duration = Duration::from_secs(1);

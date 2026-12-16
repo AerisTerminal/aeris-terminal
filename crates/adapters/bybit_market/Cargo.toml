@@ -13,7 +13,7 @@ aeris_platform_runtime = { path = "../../platform_runtime" }
 aeris_provider_spi = { path = "../../provider_spi" }
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
-web-time.workspace = true
+ureq.workspace = true
 
 [lints]
 workspace = true

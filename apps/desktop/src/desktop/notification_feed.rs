@@ -4,7 +4,7 @@
 //! states rather than announcements and are not recorded. The history lives only in memory.
 
 use std::collections::VecDeque;
-use web_time::Instant;
+use std::time::Instant;
 
 use gpui::SharedString;
 

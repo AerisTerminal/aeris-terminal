@@ -1174,7 +1174,8 @@ fn workspace_tab_spec(
     let values = summary.map_or_else(MarketSummaryValues::default, MarketSummaryEntry::values);
     let price = summary.and_then(|entry| workspace_tab_price_label(values, &entry.instrument));
     let change = workspace_tab_change_label(values);
-    let aria_label = workspace_tab_aria_label(&label, unsaved, price.as_deref(), change.as_deref());
+    let aria_label =
+        workspace_tab_aria_label(&label, unsaved, price.as_deref(), change.as_deref());
     let direction = values
         .change
         .map(|value| value.cmp(&0))
@@ -1248,10 +1249,7 @@ fn workspace_tab_visual(
         .gap_1()
         .child(lead_icon)
         .child(div().min_w_0().truncate().child(spec.label.clone()))
-        .children(
-            spec.unsaved
-                .then(|| layouts_view::unsaved_layout_dot(theme)),
-        )
+        .children(spec.unsaved.then(|| layouts_view::unsaved_layout_dot(theme)))
         .children(quote);
     (spec.label, spec.aria_label, content)
 }
@@ -1319,9 +1317,9 @@ fn workspace_tab_quote(
                     .flex()
                     .items_center()
                     .gap(px(WORKSPACE_TAB_DIRECTION_GAP))
-                    .children(
-                        direction.map(|dir| workspace_tab_direction_triangle(dir, change_color)),
-                    )
+                    .children(direction.map(|dir| {
+                        workspace_tab_direction_triangle(dir, change_color)
+                    }))
                     .child(
                         div()
                             .flex_none()
@@ -1458,9 +1456,7 @@ fn measure_workspace_tab(
     workspace_tab_measurements_from_widths(TabContentWidths {
         icon: Some(WORKSPACE_TAB_EXCHANGE_GLYPH),
         label,
-        marker: spec
-            .unsaved
-            .then_some(layouts_view::UNSAVED_LAYOUT_DOT_SIZE),
+        marker: spec.unsaved.then_some(layouts_view::UNSAVED_LAYOUT_DOT_SIZE),
         direction,
         price,
         change,
@@ -1516,8 +1512,8 @@ fn allocate_workspace_tab_widths(natural_widths: &[f32], available: f32) -> Vec<
     if total <= budget {
         return desired;
     }
-    let min_total =
-        WORKSPACE_TAB_MIN_WIDTH * f32::from(u16::try_from(desired.len()).unwrap_or(u16::MAX));
+    let min_total = WORKSPACE_TAB_MIN_WIDTH
+        * f32::from(u16::try_from(desired.len()).unwrap_or(u16::MAX));
     if budget <= min_total {
         return vec![WORKSPACE_TAB_MIN_WIDTH; desired.len()];
     }
@@ -2331,11 +2327,7 @@ mod tests {
 
         // Many equal tabs shrink together before hitting the scroll floor.
         let crowded = allocate_workspace_tab_widths(&[230.0; 8], 1200.0);
-        assert!(
-            crowded
-                .iter()
-                .all(|&w| w < 230.0 && w > WORKSPACE_TAB_MIN_WIDTH)
-        );
+        assert!(crowded.iter().all(|&w| w < 230.0 && w > WORKSPACE_TAB_MIN_WIDTH));
         assert!(crowded.iter().sum::<f32>() + 32.0 + 36.0 + 9.0 * 8.0 <= 1200.0);
 
         // Extreme crowding floors at minimum width and caps oversized labels.

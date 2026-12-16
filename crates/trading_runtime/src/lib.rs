@@ -8,15 +8,8 @@ mod order_templates;
 mod plan;
 mod risk;
 mod round_trip;
-pub(crate) type StoreOpResult<T = ()> = Result<T, String>;
-
 mod service;
-#[cfg(not(target_family = "wasm"))]
 mod store;
-#[cfg(target_family = "wasm")]
-mod web_store;
-#[cfg(target_family = "wasm")]
-use web_store as store;
 mod strategy;
 pub mod venue;
 

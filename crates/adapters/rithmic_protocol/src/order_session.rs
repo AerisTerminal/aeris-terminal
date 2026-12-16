@@ -14,8 +14,11 @@ use crate::{
     TradeRoutesRequest,
     session::{AuthenticatedConnection, map_protocol_error},
 };
-use std::{collections::VecDeque, fmt, time::Duration};
-use web_time::Instant;
+use std::{
+    collections::VecDeque,
+    fmt,
+    time::{Duration, Instant},
+};
 
 /// Accounts whose update streams one plant connection may track.
 pub const MAXIMUM_TRACKED_RITHMIC_ACCOUNTS: usize = 64;

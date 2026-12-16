@@ -39,8 +39,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Duration;
-use web_time::Instant;
+use std::time::{Duration, Instant};
 
 /// Replays that may be open at once.
 pub const MAXIMUM_RECORDING_REPLAYS: usize = 4;
@@ -737,9 +736,22 @@ pub(in crate::market_service) fn start_runtime(
     };
     let activity = handle.active_workers();
     let lifecycle = Arc::clone(&started.lifecycle);
-    if let Err(error) = spawn_replay_worker(worker, activity, lifecycle, &mut started) {
-        started.cancel_and_join();
-        return Err(error);
+    let spawned = thread::Builder::new()
+        .name(WORKER_NAME.to_owned())
+        .spawn(move || {
+            let _activity = ActiveWorkerGuard::register(WORKER_NAME, activity);
+            let stop = Arc::clone(&worker.stop);
+            worker.run();
+            if !stop.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure("Recording replay stopped unexpectedly");
+            }
+        });
+    match spawned {
+        Ok(handle) => started.workers.push(handle),
+        Err(error) => {
+            started.cancel_and_join();
+            return Err(error.to_string());
+        }
     }
     Ok(ProviderRuntimeRecord {
         descriptor,
@@ -759,38 +771,6 @@ pub(in crate::market_service) fn start_runtime(
         },
         workers: started.workers,
     })
-}
-
-#[cfg(target_family = "wasm")]
-fn spawn_replay_worker(
-    _worker: ReplayWorker,
-    _activity: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    _lifecycle: Arc<crate::market_service::ProviderRuntimeLifecycle>,
-    _started: &mut crate::market_service::StartedProviderRuntime,
-) -> crate::market_service::MarketOpResult {
-    Ok(())
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn spawn_replay_worker(
-    worker: ReplayWorker,
-    activity: Arc<Mutex<std::collections::BTreeSet<String>>>,
-    lifecycle: Arc<crate::market_service::ProviderRuntimeLifecycle>,
-    started: &mut crate::market_service::StartedProviderRuntime,
-) -> crate::market_service::MarketOpResult {
-    let handle = thread::Builder::new()
-        .name(WORKER_NAME.to_owned())
-        .spawn(move || {
-            let _activity = ActiveWorkerGuard::register(WORKER_NAME, activity);
-            let stop = Arc::clone(&worker.stop);
-            worker.run();
-            if !stop.load(Ordering::Acquire) {
-                lifecycle.mark_terminal_failure("Recording replay stopped unexpectedly");
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    started.workers.push(handle);
-    Ok(())
 }
 
 /// The worker's reading position in one replay.

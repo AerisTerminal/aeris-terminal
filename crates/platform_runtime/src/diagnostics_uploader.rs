@@ -18,9 +18,8 @@ use std::{
         mpsc::{Receiver, RecvTimeoutError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aeris_observability::{
     DiagnosticIncident, IncidentSinkGuard, diagnostic, flush_diagnostics, install_incident_sink,

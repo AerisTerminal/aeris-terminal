@@ -272,9 +272,7 @@ impl RenderOnce for TextArea {
             let font_size = self.font_size.unwrap_or(px(13.0));
             #[cfg(target_os = "macos")]
             let mono_font = "Menlo";
-            #[cfg(target_family = "wasm")]
-            let mono_font = aeris_design_system::platform_numeric_font_family();
-            #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+            #[cfg(not(target_os = "macos"))]
             let mono_font = "Consolas";
             return div()
                 .flex_1()

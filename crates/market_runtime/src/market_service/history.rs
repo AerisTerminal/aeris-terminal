@@ -441,9 +441,9 @@ fn coalesce_history_requests(
     // Brief coalescing window so sibling panes restored on cold launch
     // arrive together and all paint their local disk-cache previews
     // before the first blocking network fetch begins.
-    let coalesce_deadline = web_time::Instant::now() + std::time::Duration::from_millis(15);
+    let coalesce_deadline = std::time::Instant::now() + std::time::Duration::from_millis(15);
     while queued.len() < super::HISTORY_CAPACITY {
-        let remaining = coalesce_deadline.saturating_duration_since(web_time::Instant::now());
+        let remaining = coalesce_deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }

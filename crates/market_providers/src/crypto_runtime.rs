@@ -9,9 +9,8 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use aeris_contracts::{InstallProviderInstrument, ProviderContractMetadata};
 use aeris_crypto_common::{
@@ -657,35 +656,19 @@ fn spawn_crypto_worker(
     run: impl FnOnce(&Arc<AtomicBool>) + Send + 'static,
 ) -> std::io::Result<()> {
     let cancellation = Arc::clone(&started.cancellation);
-    #[cfg(target_family = "wasm")]
-    {
-        drop((handle, name, failure));
-        // Hold the worker closure (and its bounded control receivers) alive until
-        // cancellation so coordinator control sends never observe false disconnects.
-        wasm_bindgen_futures::spawn_local(async move {
-            let _hold = run;
-            while !cancellation.load(Ordering::Acquire) {
-                aeris_platform_runtime::sleep_ms(250).await;
+    let lifecycle = Arc::clone(&started.lifecycle);
+    let activity = handle.active_workers();
+    let worker = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _guard = ActiveWorkerGuard::register(name, activity);
+            run(&cancellation);
+            if !cancellation.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure(failure);
             }
-        });
-        Ok(())
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let lifecycle = Arc::clone(&started.lifecycle);
-        let activity = handle.active_workers();
-        let worker = thread::Builder::new()
-            .name(name.to_owned())
-            .spawn(move || {
-                let _guard = ActiveWorkerGuard::register(name, activity);
-                run(&cancellation);
-                if !cancellation.load(Ordering::Acquire) {
-                    lifecycle.mark_terminal_failure(failure);
-                }
-            })?;
-        started.workers.push(worker);
-        Ok(())
-    }
+        })?;
+    started.workers.push(worker);
+    Ok(())
 }
 
 fn realtime_channels(

@@ -35,8 +35,8 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, TrapCode};
-use web_time::Instant;
 
 /// Required guest export returning the supported sandbox ABI version (`u32`).
 pub const WASM_EXPORT_ABI_VERSION: &str = "aeris_study_abi_version";

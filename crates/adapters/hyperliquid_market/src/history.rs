@@ -5,11 +5,13 @@
 //! page already splits closed history from the still-open period, which the
 //! live handoff seeds as the in-flight bar.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use crate::{
     CandleSnapshotRequest, HyperliquidCandlePage, HyperliquidHttpClient, HyperliquidHttpConfig,
@@ -86,62 +88,6 @@ pub fn fetch(
         },
         stop,
     )?;
-    if stop.load(Ordering::Acquire) {
-        return Err("Hyperliquid history request was cancelled".to_string());
-    }
-    snapshot_from_page(page, ranged)
-}
-
-/// Fetches one bounded candle page over the browser `fetch` API on `wasm32`.
-///
-/// # Errors
-/// Returns an error for inconsistent identity, unsupported intervals,
-/// transport or decode failure, an empty initial page, or cancellation.
-#[cfg(target_family = "wasm")]
-pub async fn fetch_web(
-    series: BarSeriesKey,
-    installed: HistoryInstrument,
-    window: HistoryFetchWindow,
-    stop: Arc<AtomicBool>,
-) -> crate::http::HyperliquidResult<ProviderHistorySnapshot> {
-    if stop.load(Ordering::Acquire) {
-        return Err("Hyperliquid history request was cancelled".to_string());
-    }
-    if installed.provider != "hyperliquid"
-        || installed.instrument_id != series.instrument_id
-        || installed.entitlement_id != series.entitlement_id
-        || series.definition_version != 1
-    {
-        return Err("Hyperliquid history identity is inconsistent".to_string());
-    }
-    hyperliquid_interval_for_period(series.period)?;
-    let maximum_bars = window.maximum_bars.clamp(1, MAXIMUM_HYPERLIQUID_CANDLES);
-    let now_millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| "system clock is invalid".to_string())?
-        .as_millis();
-    let now_millis =
-        i64::try_from(now_millis).map_err(|_| "system clock is invalid".to_string())?;
-    let ranged = window.range.is_some();
-    let (start_millis, end_millis) = match window.range {
-        Some(range) => history_window_for_range(series.period, maximum_bars, range, now_millis)?,
-        None => history_window(series.period, maximum_bars, now_millis)?,
-    };
-    let page = crate::http::fetch_candle_snapshot_web(
-        &CandleSnapshotRequest {
-            wire_coin: &installed.provider_symbol,
-            period: series.period,
-            start_millis,
-            end_millis,
-            now_millis,
-            price_scale: NORMALIZED_PRICE_SCALE,
-            quantity_scale: NORMALIZED_QUANTITY_SCALE,
-            config: HyperliquidHttpConfig::default(),
-            priority: HyperliquidRequestPriority::Interactive,
-        },
-        &stop,
-    )
-    .await?;
     if stop.load(Ordering::Acquire) {
         return Err("Hyperliquid history request was cancelled".to_string());
     }

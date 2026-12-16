@@ -442,40 +442,6 @@ fn hyperliquid_candle_interval(period: BarPeriod) -> Result<String, String> {
         .map_err(|_| "Hyperliquid history is unavailable for this interval".to_string())
 }
 
-#[cfg(target_family = "wasm")]
-async fn fetch_hyperliquid_history_web(
-    request: HistoryRequest,
-) -> crate::ProviderOpResult<HistorySnapshot> {
-    let installed = request
-        .instrument
-        .as_ref()
-        .ok_or_else(|| "Provider instrument is not installed".to_string())?;
-    let instrument = history_instrument_from_install(installed);
-    if hyperliquid_interval_for_period(request.series.period).is_ok() {
-        return aeris_hyperliquid_market_adapter::history::fetch_web(
-            request.series.clone(),
-            instrument,
-            request.req_window(),
-            Arc::clone(&request.stop),
-        )
-        .await;
-    }
-    let Some((base_period, ratio)) =
-        crate::resample::select_base_period(request.series.period, HYPERLIQUID_NATIVE_SECONDS)
-    else {
-        return Err("Provider history is unavailable for this interval".to_string());
-    };
-    let base_req = crate::resample::derive_base_request(&request, base_period, ratio);
-    let base_snap = aeris_hyperliquid_market_adapter::history::fetch_web(
-        base_req.series.clone(),
-        instrument,
-        base_req.req_window(),
-        Arc::clone(&base_req.stop),
-    )
-    .await?;
-    crate::resample::resample_snapshot(request.series.period, base_snap)
-}
-
 fn hyperliquid_supported_period(period: BarPeriod) -> Result<(), String> {
     if hyperliquid_interval_for_period(period).is_ok() {
         return Ok(());
@@ -483,28 +449,13 @@ fn hyperliquid_supported_period(period: BarPeriod) -> Result<(), String> {
     crate::resample::supports_or_derives(period, HYPERLIQUID_NATIVE_SECONDS)
 }
 
-fn start_hyperliquid_history(
-    spec: ProviderRuntimeSpec,
-    handle: &ProviderStartHandle<'_>,
-) -> crate::ProviderOpResult<StartedProviderRuntime> {
-    #[cfg(target_family = "wasm")]
-    {
-        drop(spec);
-        Ok(handle.start_web_history_runtime(fetch_hyperliquid_history_web))
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        handle.start_history_runtime(spec)
-    }
-}
-
 fn start_hyperliquid_runtime(
     spec: ProviderRuntimeSpec,
     handle: &ProviderStartHandle<'_>,
-) -> crate::ProviderOpResult<ProviderRuntimeRecord> {
+) -> Result<ProviderRuntimeRecord, String> {
     let enabled = spec.realtime_enabled;
     let descriptor = spec.descriptor;
-    let mut started = start_hyperliquid_history(spec, handle)?;
+    let mut started = handle.start_history_runtime(spec)?;
     let wake = handle.wake();
     let active_workers = handle.active_workers();
     let reconnect_delay = enabled
@@ -633,44 +584,29 @@ fn spawn_hyperliquid_catalog(
     ws_generation: Arc<AtomicU64>,
 ) -> std::io::Result<()> {
     let cancellation = Arc::clone(&started.cancellation);
-    #[cfg(target_family = "wasm")]
-    {
-        drop((active_workers, events, scan_jobs, ws_generation));
-        wasm_bindgen_futures::spawn_local(async move {
-            while !cancellation.load(Ordering::Acquire) {
-                while controls.try_recv().is_ok() {}
-                aeris_platform_runtime::sleep_ms(100).await;
+    let lifecycle = Arc::clone(&started.lifecycle);
+    let activity = Arc::clone(active_workers);
+    let worker = thread::Builder::new()
+        .name(crate::hyperliquid_realtime::CATALOG_WORKER_NAME.to_string())
+        .spawn(move || {
+            let _activity = ActiveWorkerGuard::register(
+                crate::hyperliquid_realtime::CATALOG_WORKER_NAME,
+                activity,
+            );
+            crate::hyperliquid_realtime::run_catalog(
+                &controls,
+                &events,
+                &scan_jobs,
+                &ws_generation,
+                &cancellation,
+                HyperliquidHttpConfig::default(),
+            );
+            if !cancellation.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure("Provider catalog runtime stopped unexpectedly");
             }
-        });
-        return Ok(());
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let lifecycle = Arc::clone(&started.lifecycle);
-        let activity = Arc::clone(active_workers);
-        let worker = thread::Builder::new()
-            .name(crate::hyperliquid_realtime::CATALOG_WORKER_NAME.to_string())
-            .spawn(move || {
-                let _activity = ActiveWorkerGuard::register(
-                    crate::hyperliquid_realtime::CATALOG_WORKER_NAME,
-                    activity,
-                );
-                crate::hyperliquid_realtime::run_catalog(
-                    &controls,
-                    &events,
-                    &scan_jobs,
-                    &ws_generation,
-                    &cancellation,
-                    HyperliquidHttpConfig::default(),
-                );
-                if !cancellation.load(Ordering::Acquire) {
-                    lifecycle
-                        .mark_terminal_failure("Provider catalog runtime stopped unexpectedly");
-                }
-            })?;
-        started.workers.push(worker);
-        Ok(())
-    }
+        })?;
+    started.workers.push(worker);
+    Ok(())
 }
 
 fn spawn_hyperliquid_scan(
@@ -680,45 +616,31 @@ fn spawn_hyperliquid_scan(
     events: CatalogPublisher<HyperliquidCatalogEvent>,
 ) -> std::io::Result<()> {
     let cancellation = Arc::clone(&started.cancellation);
-    #[cfg(target_family = "wasm")]
-    {
-        drop((active_workers, events));
-        wasm_bindgen_futures::spawn_local(async move {
-            while !cancellation.load(Ordering::Acquire) {
-                while jobs.try_recv().is_ok() {}
-                aeris_platform_runtime::sleep_ms(100).await;
+    let lifecycle = Arc::clone(&started.lifecycle);
+    let activity = Arc::clone(active_workers);
+    let worker = thread::Builder::new()
+        .name(crate::hyperliquid_market_scan::SCAN_WORKER_NAME.to_string())
+        .spawn(move || {
+            let _activity = ActiveWorkerGuard::register(
+                crate::hyperliquid_market_scan::SCAN_WORKER_NAME,
+                activity,
+            );
+            let mut client = HyperliquidHttpClient::default();
+            crate::hyperliquid_market_scan::run_scan(
+                &jobs,
+                &events,
+                &cancellation,
+                &SystemClock,
+                |request, stop| {
+                    crate::hyperliquid_market_scan::fetch_candles(&mut client, request, stop)
+                },
+            );
+            if !cancellation.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure("Provider scan runtime stopped unexpectedly");
             }
-        });
-        return Ok(());
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let lifecycle = Arc::clone(&started.lifecycle);
-        let activity = Arc::clone(active_workers);
-        let worker = thread::Builder::new()
-            .name(crate::hyperliquid_market_scan::SCAN_WORKER_NAME.to_string())
-            .spawn(move || {
-                let _activity = ActiveWorkerGuard::register(
-                    crate::hyperliquid_market_scan::SCAN_WORKER_NAME,
-                    activity,
-                );
-                let mut client = HyperliquidHttpClient::default();
-                crate::hyperliquid_market_scan::run_scan(
-                    &jobs,
-                    &events,
-                    &cancellation,
-                    &SystemClock,
-                    |request, stop| {
-                        crate::hyperliquid_market_scan::fetch_candles(&mut client, request, stop)
-                    },
-                );
-                if !cancellation.load(Ordering::Acquire) {
-                    lifecycle.mark_terminal_failure("Provider scan runtime stopped unexpectedly");
-                }
-            })?;
-        started.workers.push(worker);
-        Ok(())
-    }
+        })?;
+    started.workers.push(worker);
+    Ok(())
 }
 
 fn spawn_hyperliquid_provider(
@@ -730,46 +652,28 @@ fn spawn_hyperliquid_provider(
     wake: ProviderCoordinatorWake,
 ) -> std::io::Result<()> {
     let cancellation = Arc::clone(&started.cancellation);
-    #[cfg(target_family = "wasm")]
-    {
-        drop(active_workers);
-        wasm_bindgen_futures::spawn_local(async move {
-            crate::hyperliquid_realtime::run_web(
-                controls,
-                events,
-                cancellation,
-                ws_generation,
-                wake,
-            )
-            .await;
-        });
-        return Ok(());
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let lifecycle = Arc::clone(&started.lifecycle);
-        let activity = Arc::clone(active_workers);
-        let worker = thread::Builder::new()
-            .name(crate::hyperliquid_realtime::PROVIDER_WORKER_NAME.to_string())
-            .spawn(move || {
-                let _activity = ActiveWorkerGuard::register(
-                    crate::hyperliquid_realtime::PROVIDER_WORKER_NAME,
-                    activity,
-                );
-                crate::hyperliquid_realtime::run(
-                    &controls,
-                    &events,
-                    &cancellation,
-                    &ws_generation,
-                    &wake,
-                );
-                if !cancellation.load(Ordering::Acquire) {
-                    lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
-                }
-            })?;
-        started.workers.push(worker);
-        Ok(())
-    }
+    let lifecycle = Arc::clone(&started.lifecycle);
+    let activity = Arc::clone(active_workers);
+    let worker = thread::Builder::new()
+        .name(crate::hyperliquid_realtime::PROVIDER_WORKER_NAME.to_string())
+        .spawn(move || {
+            let _activity = ActiveWorkerGuard::register(
+                crate::hyperliquid_realtime::PROVIDER_WORKER_NAME,
+                activity,
+            );
+            crate::hyperliquid_realtime::run(
+                &controls,
+                &events,
+                &cancellation,
+                &ws_generation,
+                &wake,
+            );
+            if !cancellation.load(Ordering::Acquire) {
+                lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
+            }
+        })?;
+    started.workers.push(worker);
+    Ok(())
 }
 
 fn spawn_hyperliquid_display_depth(
@@ -781,37 +685,23 @@ fn spawn_hyperliquid_display_depth(
     reconnect_delay: Duration,
 ) -> std::io::Result<()> {
     let cancellation = Arc::clone(&started.cancellation);
-    #[cfg(target_family = "wasm")]
-    {
-        drop((active_workers, events, wake, reconnect_delay));
-        wasm_bindgen_futures::spawn_local(async move {
-            while !cancellation.load(Ordering::Acquire) {
-                while controls.try_recv().is_ok() {}
-                aeris_platform_runtime::sleep_ms(100).await;
-            }
-        });
-        return Ok(());
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        let activity = Arc::clone(active_workers);
-        let worker = thread::Builder::new()
-            .name(crate::hyperliquid_display_depth::WORKER_NAME.to_string())
-            .spawn(move || {
-                let _activity = ActiveWorkerGuard::register(
-                    crate::hyperliquid_display_depth::WORKER_NAME,
-                    activity,
-                );
-                let notify = move || wake.notify();
-                crate::hyperliquid_display_depth::run(
-                    &controls,
-                    &events,
-                    &cancellation,
-                    &notify,
-                    reconnect_delay,
-                );
-            })?;
-        started.workers.push(worker);
-        Ok(())
-    }
+    let activity = Arc::clone(active_workers);
+    let worker = thread::Builder::new()
+        .name(crate::hyperliquid_display_depth::WORKER_NAME.to_string())
+        .spawn(move || {
+            let _activity = ActiveWorkerGuard::register(
+                crate::hyperliquid_display_depth::WORKER_NAME,
+                activity,
+            );
+            let notify = move || wake.notify();
+            crate::hyperliquid_display_depth::run(
+                &controls,
+                &events,
+                &cancellation,
+                &notify,
+                reconnect_delay,
+            );
+        })?;
+    started.workers.push(worker);
+    Ok(())
 }

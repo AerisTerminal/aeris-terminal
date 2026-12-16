@@ -34,12 +34,7 @@ use chart_ui_types::{
 };
 mod chrome_menu;
 mod command_palette;
-#[cfg(not(target_family = "wasm"))]
 mod download_offer;
-#[cfg(target_family = "wasm")]
-mod web_download_offer;
-#[cfg(target_family = "wasm")]
-use web_download_offer as download_offer;
 mod drawing_context_toolbar;
 mod drawing_settings_dialog;
 mod drawing_toolbar;
@@ -113,15 +108,8 @@ mod time_sales_panel;
 mod toaster;
 mod trade_copier_view;
 mod trading_hotkeys;
-pub(super) type DesktopOpResult<T = ()> = Result<T, String>;
-
 mod trading_report;
-#[cfg(not(target_family = "wasm"))]
 mod update;
-#[cfg(target_family = "wasm")]
-mod web_update;
-#[cfg(target_family = "wasm")]
-use web_update as update;
 mod volume_dialog;
 mod window_state;
 use window_state::{ActivityChange, WindowState};
@@ -247,7 +235,6 @@ use gpui::{
     Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowOptions,
     actions, canvas, div, ease_out_quint, img, point, prelude::*, px, relative, size,
 };
-#[cfg(not(target_family = "wasm"))]
 use gpui_platform::application;
 use indicator_menu::{
     IndicatorDialogState, IndicatorDialogTemplates, cloud_toolchain_dialog_layer,
@@ -302,7 +289,7 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     task::{Context as TaskContext, Poll, Waker},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use study_editor_dialog::{
     StudyEditorDialogState, StudyEditorDock, StudyEditorHeightDrag, StudyEditorWidthDrag,
@@ -337,7 +324,6 @@ use toaster::Toaster;
 use update::{DesktopUpdater, UpdatePresentation, UpdateState};
 use volume_dialog::volume_dialog_layer;
 use watchlist_panel::{WATCHLIST_ROW_HEIGHT, WatchlistPanelState};
-use web_time::Instant;
 #[cfg(test)]
 use workspace_layout::workspace_split_ratio;
 use workspace_layout::{
@@ -4130,7 +4116,7 @@ fn wait_for_account_restore_readiness(
     timeout: std::time::Duration,
     mut readiness: impl FnMut() -> aeris_account_runtime::AccountRestoreReadiness,
 ) -> Result<(), String> {
-    let deadline = web_time::Instant::now() + timeout;
+    let deadline = std::time::Instant::now() + timeout;
     loop {
         match readiness() {
             aeris_account_runtime::AccountRestoreReadiness::Ready => return Ok(()),
@@ -4139,7 +4125,7 @@ fn wait_for_account_restore_readiness(
             }
             aeris_account_runtime::AccountRestoreReadiness::Pending => {}
         }
-        if web_time::Instant::now() >= deadline {
+        if std::time::Instant::now() >= deadline {
             return Err("candidate account restore local readiness timed out".to_string());
         }
         std::thread::sleep(ACCOUNT_RESTORE_READINESS_POLL_INTERVAL);
@@ -4163,9 +4149,8 @@ mod desktop_readiness_account_tests {
         cell::{Cell, RefCell},
         rc::Rc,
         sync::atomic::{AtomicUsize, Ordering},
-        time::Duration,
+        time::{Duration, Instant},
     };
-    use web_time::Instant;
 
     type Events = Rc<RefCell<Vec<&'static str>>>;
 
@@ -4359,8 +4344,8 @@ mod desktop_readiness_workspace_tests {
 
     #[test]
     fn readiness_trading_runs_on_a_copy_and_never_creates_the_users_database() {
-        let nanos = web_time::SystemTime::now()
-            .duration_since(web_time::UNIX_EPOCH)
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
         let root = std::env::temp_dir().join(format!(
             "aeris-desktop-readiness-trading-{}-{nanos}",
@@ -4411,17 +4396,9 @@ mod desktop_readiness_workspace_tests {
     }
 }
 
-#[cfg(target_family = "wasm")]
-fn run_desktop_readiness_command(
-    _arguments: impl Iterator<Item = std::ffi::OsString>,
-) -> DesktopOpResult {
-    Err("desktop readiness checks are unavailable on browser builds".to_string())
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn run_desktop_readiness_command(
     mut arguments: impl Iterator<Item = std::ffi::OsString>,
-) -> DesktopOpResult {
+) -> Result<(), String> {
     let usage = "usage: aeris_desktop --desktop-readiness <report-path>";
     let report_path = arguments.next().ok_or_else(|| usage.to_string())?;
     if arguments.next().is_some() {
@@ -4508,7 +4485,6 @@ fn with_readiness_account_session<G, Q: AccountRefreshExitClaim>(
 }
 
 /// Starts the candidate's market and trading owners and reports what they reached.
-#[cfg(not(target_family = "wasm"))]
 fn run_candidate_services(
     workspace_revision: u64,
 ) -> Result<aeris_release_lifecycle::ReadinessReport, String> {
@@ -4561,7 +4537,6 @@ fn run_candidate_services(
 /// Starts the candidate's trading owner on a private copy of `database`. The copy is taken
 /// without opening the user's store, so a failed or rolled-back update leaves it openable by
 /// the release it came from. Shut the owner down before dropping the copy.
-#[cfg(not(target_family = "wasm"))]
 fn start_readiness_trading(
     database: &std::path::Path,
 ) -> Result<
@@ -4578,7 +4553,6 @@ fn start_readiness_trading(
     Ok((copy, trading))
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn readiness_data_root_fields() -> Result<(bool, String, &'static str), String> {
     let root = aeris_platform_runtime::active_data_root()
         .map_err(|_| "candidate data root policy is unavailable".to_string())?;
@@ -4605,15 +4579,8 @@ fn trading_database_path() -> Result<std::path::PathBuf, aeris_trading_runtime::
             "trading data root is unavailable: {error}"
         ))
     })?;
-    #[cfg(target_family = "wasm")]
-    {
-        Ok(root.join("trading.sqlite3"))
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        // The launcher reads the store schema at this same path before a rollback.
-        Ok(aeris_release_lifecycle::trading_database_path(&root))
-    }
+    // The launcher reads the store schema at this same path before a rollback.
+    Ok(aeris_release_lifecycle::trading_database_path(&root))
 }
 
 fn start_trading_service(
@@ -4646,8 +4613,8 @@ fn quarantine_trading_database(database: &std::path::Path) -> Result<std::path::
     let directory = database
         .parent()
         .ok_or_else(|| "trading database has no parent directory".to_string())?;
-    let unix = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
+    let unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "system clock precedes Unix epoch".to_string())?
         .as_millis();
     let quarantine = directory.join(format!("trading.corrupt-{unix}.sqlite3"));
@@ -4731,8 +4698,8 @@ mod trading_corruption_tests {
         let directory = std::env::temp_dir().join(format!(
             "aeris-corruption-quarantine-{}-{}",
             std::process::id(),
-            web_time::SystemTime::now()
-                .duration_since(web_time::UNIX_EPOCH)
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos()
         ));
@@ -5860,10 +5827,6 @@ pub(super) fn run(
     };
     launch_desktop_session(startup, instance_lock, &initial_theme);
 }
-#[cfg(target_family = "wasm")]
-fn promote_installed_launcher(_command_arguments: &[std::ffi::OsString]) {}
-
-#[cfg(not(target_family = "wasm"))]
 fn promote_installed_launcher(command_arguments: &[std::ffi::OsString]) {
     let launcher_promotion = update::launcher_promotion_applies(
         command_arguments,
@@ -6070,20 +6033,9 @@ pub(super) fn report_window_unavailable(error: &impl std::fmt::Display, cx: &App
     })
 }
 
-fn platform_application() -> gpui::Application {
-    #[cfg(target_family = "wasm")]
-    {
-        gpui_platform::single_threaded_web()
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        application()
-    }
-}
-
 fn run_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle) {
     let initial_theme = configured.chart_chrome.theme();
-    platform_application()
+    application()
         .with_assets(assets::AerisAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
@@ -6096,7 +6048,7 @@ fn run_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle) {
 /// owner reports a usable session.
 fn run_sign_in(gate: sign_in_gate::SignInGate, initial_theme: &AerisTheme) {
     let initial_theme = *initial_theme;
-    platform_application()
+    application()
         .with_assets(assets::AerisAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {

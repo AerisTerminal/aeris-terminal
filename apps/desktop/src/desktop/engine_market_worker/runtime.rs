@@ -12,10 +12,8 @@ use aeris_observability::diagnostic;
 use aeris_trading::market::MarketRoute;
 use aeris_trading_runtime::clock::Clock;
 use std::collections::BTreeMap;
-use std::time::Duration;
-use web_time::Instant;
+use std::time::{Duration, Instant};
 
-#[cfg(not(target_family = "wasm"))]
 pub(super) fn run_workers(
     market: &MarketService,
     client_id: u64,
@@ -56,95 +54,6 @@ pub(super) fn run_workers(
     result.and(detach_result)
 }
 
-#[cfg(target_family = "wasm")]
-pub(super) async fn run_workers_web(
-    market: &MarketService,
-    client_id: u64,
-    endpoints: &mut Vec<EndpointRecord>,
-    mut additions: Option<mpsc::Receiver<EndpointRecord>>,
-    trading: &aeris_trading_runtime::TradingService,
-    clock: &dyn Clock,
-) -> crate::desktop::DesktopOpResult {
-    for record in endpoints.iter() {
-        match record
-            .endpoint
-            .messages
-            .send(PaneProjectionEvent::SessionStatus {
-                generation: record.endpoint.active_generation,
-                status: LocalSessionStatus::Connection {
-                    state: FeedConnectionState::Discovering,
-                    transport_rtt_nanos: None,
-                },
-            }) {
-            Ok(()) | Err(MarketWorkerSendError::Disconnected) => {}
-            Err(MarketWorkerSendError::Full) => {
-                diagnostic!("Aeris market connection status could not enter the pane mailbox");
-            }
-        }
-    }
-    market.attach(client_id)?;
-    let owns_ticket_interest = additions.is_some();
-    for record in endpoints.iter_mut() {
-        initialize_record(market, client_id, record)?;
-    }
-    let mut next_session_status_at = Instant::now();
-    let mut ticket_routes = Vec::<MarketRoute>::new();
-    let mut ticket_interest_dirty = true;
-    let mut loop_result = Ok(());
-    while additions.is_some() || endpoints.iter().any(|record| record.endpoint.active) {
-        ticket_interest_dirty |= attach_additions(market, client_id, endpoints, &mut additions);
-        for record in endpoints.iter_mut().filter(|record| record.endpoint.active) {
-            let (commands, disconnected) = drain_command_batch(&record.endpoint.commands);
-            for command in commands {
-                if let Err(error) = process_command(market, client_id, record, command) {
-                    report_failure(
-                        &record.endpoint.messages,
-                        record
-                            .role
-                            .demands_series()
-                            .then_some(record.endpoint.active_generation),
-                        error,
-                    );
-                }
-            }
-            if disconnected {
-                retire_endpoint(market, client_id, &mut record.endpoint);
-                ticket_interest_dirty = true;
-            }
-        }
-        endpoints.retain(|record| record.endpoint.active);
-        if owns_ticket_interest && ticket_interest_dirty {
-            update_ticket_interest(endpoints, &mut ticket_routes, trading);
-            ticket_interest_dirty = false;
-        }
-        let session_tick_due = Instant::now() >= next_session_status_at;
-        publish_session_statuses(endpoints, session_tick_due, clock);
-        if session_tick_due {
-            next_session_status_at = Instant::now() + Duration::from_secs(60);
-        }
-        match drain_market_events(market, client_id, endpoints, next_session_status_at, clock) {
-            Ok(changed) => ticket_interest_dirty |= changed,
-            Err(error) => {
-                loop_result = Err(error);
-                break;
-            }
-        }
-        if owns_ticket_interest && ticket_interest_dirty {
-            update_ticket_interest(endpoints, &mut ticket_routes, trading);
-            ticket_interest_dirty = false;
-        }
-        aeris_platform_runtime::sleep_ms(16).await;
-    }
-    if owns_ticket_interest && let Err(error) = trading.set_ticket_interest(Vec::new()) {
-        diagnostic!("Aeris ticket quote interest could not be released: {error}");
-    }
-    for record in endpoints.iter_mut().filter(|record| record.endpoint.active) {
-        retire_endpoint(market, client_id, &mut record.endpoint);
-    }
-    let detach_result = market.detach(client_id);
-    loop_result.and(detach_result)
-}
-
 fn attach_additions(
     market: &MarketService,
     client_id: u64,
@@ -183,7 +92,6 @@ fn attach_additions(
     added
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn run_attached_workers(
     market: &MarketService,
     client_id: u64,
@@ -261,13 +169,10 @@ fn drain_market_events(
         })
         .collect::<Vec<_>>();
     if consumer_budgets.is_empty() {
-        #[cfg(not(target_family = "wasm"))]
         let _ready = market.wait_for_events(
             client_id,
             next_session_status_at.saturating_duration_since(Instant::now()),
         );
-        #[cfg(target_family = "wasm")]
-        drop(next_session_status_at);
         return Ok(false);
     }
     let events = market
@@ -290,15 +195,12 @@ fn drain_market_events(
             Err(error) => report_consumer_failure(endpoints, consumer_id, error),
         }
     }
-    #[cfg(not(target_family = "wasm"))]
     if empty {
         let _ready = market.wait_for_events(
             client_id,
             next_session_status_at.saturating_duration_since(Instant::now()),
         );
     }
-    #[cfg(target_family = "wasm")]
-    drop((empty, next_session_status_at));
     Ok(changed)
 }
 

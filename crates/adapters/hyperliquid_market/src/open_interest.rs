@@ -1,10 +1,12 @@
 //! Public Hyperliquid live open-interest snapshot via `POST /info` (`metaAndAssetCtxs`).
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
 };
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use aeris_market_data::BarPeriod;
 use aeris_provider_spi::{OpenInterestRequest, OpenInterestSample};

@@ -436,7 +436,7 @@ impl TradingStore {
 }
 
 impl TradingStore {
-    pub(super) fn checkpoint_for_shutdown(&self) -> crate::StoreOpResult {
+    pub(super) fn checkpoint_for_shutdown(&self) -> Result<(), String> {
         // SQLite reports -1 frame counts for a private in-memory or temporary
         // database. There is no durable WAL to truncate in either case.
         if self.connection.path() == Some("") {
@@ -643,7 +643,7 @@ mod tests {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash as _, Hasher as _};
     use std::io::Write as _;
-    use web_time::{SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     pub(super) fn temporary_database(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
@@ -2085,7 +2085,7 @@ mod tests {
         assert_eq!(count, ORDERS);
         drop(connection);
 
-        let started = web_time::Instant::now();
+        let started = std::time::Instant::now();
         preflight_existing_database(&path).expect("quick_check passes");
         let elapsed = started.elapsed();
         println!(

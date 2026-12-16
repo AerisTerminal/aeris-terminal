@@ -126,9 +126,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "ureq",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
  "zeroize",
 ]
 
@@ -142,7 +139,7 @@ dependencies = [
  "aeris_provider_spi",
  "serde",
  "serde_json",
- "web-time",
+ "ureq",
 ]
 
 [[package]]
@@ -155,7 +152,7 @@ dependencies = [
  "aeris_provider_spi",
  "serde",
  "serde_json",
- "web-time",
+ "ureq",
 ]
 
 [[package]]
@@ -180,13 +177,12 @@ dependencies = [
  "resvg 0.50.0",
  "serde_json",
  "sha2",
- "web-time",
 ]
 
 [[package]]
 name = "aeris_charts_core"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 dependencies = [
  "chrono",
  "chrono-tz",
@@ -197,7 +193,7 @@ dependencies = [
 [[package]]
 name = "aeris_charts_engine"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 dependencies = [
  "aeris_charts_core",
  "aeris_charts_indicators",
@@ -209,12 +205,12 @@ dependencies = [
 [[package]]
 name = "aeris_charts_indicators"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 
 [[package]]
 name = "aeris_charts_native"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 dependencies = [
  "ab_glyph",
  "aeris_charts_core",
@@ -227,12 +223,12 @@ dependencies = [
 [[package]]
 name = "aeris_charts_render"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 
 [[package]]
 name = "aeris_charts_render_gpui"
 version = "0.3.0"
-source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=cacabe1f9609834a2c2840f24c6dc4181ceea1ec#cacabe1f9609834a2c2840f24c6dc4181ceea1ec"
+source = "git+https://github.com/AerisTerminal/aeris-charts.git?rev=f98d5133ea8def5ccfc797b09dc5597c1e51d58f#f98d5133ea8def5ccfc797b09dc5597c1e51d58f"
 dependencies = [
  "aeris_charts_core",
  "aeris_charts_engine",
@@ -240,7 +236,6 @@ dependencies = [
  "gpui",
  "image",
  "smallvec",
- "web-time",
 ]
 
 [[package]]
@@ -254,7 +249,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
- "web-time",
+ "ureq",
 ]
 
 [[package]]
@@ -315,10 +310,6 @@ dependencies = [
  "sha2",
  "sys-locale",
  "sysinfo",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
  "zeroize",
 ]
 
@@ -331,7 +322,7 @@ dependencies = [
  "aeris_provider_spi",
  "serde",
  "serde_json",
- "web-time",
+ "ureq",
 ]
 
 [[package]]
@@ -371,8 +362,6 @@ dependencies = [
  "aeris_trading",
  "chrono",
  "serde_json",
- "wasm-bindgen-futures",
- "web-time",
  "zeroize",
 ]
 
@@ -393,8 +382,6 @@ dependencies = [
  "num-traits",
  "serde_json",
  "sha2",
- "wasm-bindgen-futures",
- "web-time",
  "zeroize",
 ]
 
@@ -408,8 +395,6 @@ version = "1.19.0"
 dependencies = [
  "aeris_platform_sys",
  "chrono",
- "web-sys",
- "web-time",
 ]
 
 [[package]]
@@ -422,7 +407,7 @@ dependencies = [
  "aeris_provider_spi",
  "serde",
  "serde_json",
- "web-time",
+ "ureq",
 ]
 
 [[package]]
@@ -433,7 +418,6 @@ dependencies = [
  "aeris_platform_sys",
  "base64",
  "futures-core",
- "js-sys",
  "keyring",
  "notify-rust",
  "rustls",
@@ -442,10 +426,6 @@ dependencies = [
  "sha2",
  "tungstenite",
  "ureq",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "web-time",
  "webpki-roots 1.0.12",
  "windows-registry 0.101.0",
  "zbus 6.6.0",
@@ -538,7 +518,6 @@ dependencies = [
  "sha2",
  "socket2",
  "tungstenite",
- "web-time",
  "webpki-roots 1.0.12",
  "zeroize",
 ]
@@ -554,7 +533,6 @@ dependencies = [
  "chrono-tz",
  "num-traits",
  "wasmi",
- "web-time",
 ]
 
 [[package]]
@@ -568,7 +546,6 @@ dependencies = [
  "aeris_trading",
  "gpui",
  "num-traits",
- "web-time",
 ]
 
 [[package]]
@@ -590,7 +567,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "web-time",
 ]
 
 [[package]]

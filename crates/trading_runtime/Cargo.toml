@@ -15,12 +15,9 @@ aeris_instruments = { path = "../domain/instruments" }
 aeris_observability = { path = "../observability" }
 aeris_platform_sys = { path = "../platform_sys" }
 aeris_trading = { path = "../domain/trading" }
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-web-time.workspace = true
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
-rusqlite.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true

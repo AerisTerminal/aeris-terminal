@@ -57,11 +57,11 @@ pub(super) struct ProviderOrderBook {
     pub(super) trade_tape_revision: u64,
     pub(super) trade_tape_rewrite_generation: u64,
     pub(super) trade_tape_dirty: bool,
-    pub(super) trade_tape_published_at: Option<web_time::Instant>,
+    pub(super) trade_tape_published_at: Option<std::time::Instant>,
     pub(super) retention_clock_unix_nanos: i64,
     /// When the current session last delivered a newer top of book. Trade-built
     /// series on the same instrument treat it as feed liveness between trades.
-    pub(super) quote_observed_at: Option<web_time::Instant>,
+    pub(super) quote_observed_at: Option<std::time::Instant>,
     /// Canonical market-by-order image. It mirrors the provider's order-level
     /// stream, which flows only while the instrument holds a subscription.
     pub(super) order_levels: OrderLevelBook,

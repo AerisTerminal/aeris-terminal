@@ -5,8 +5,7 @@ use crate::feed::{
     ReplayValidationError, ResnapshotReason, SequenceDecision,
 };
 use aeris_terminal_ui::BoundedUiQueue;
-use std::num::NonZeroUsize;
-use web_time::Instant;
+use std::{num::NonZeroUsize, time::Instant};
 
 pub(crate) const MAX_RECOVERY_DISPATCH_ATTEMPTS: usize = 3;
 

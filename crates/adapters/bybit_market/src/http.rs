@@ -1,6 +1,7 @@
 //! Bybit V5 public HTTPS client (instruments-info, tickers, klines).
 
 use std::{
+    io::Read,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use std::{
 
 use aeris_crypto_common::{CryptoError, CryptoResult};
 use aeris_market_data::BarPeriod;
-use aeris_platform_runtime::{CancellableHttpClient, HttpAgent, HttpClientError};
+use aeris_platform_runtime::CancellableHttpClient;
 
 use crate::{
     candles::{
@@ -81,7 +82,7 @@ impl BybitHttpClient {
             request.end_millis
         );
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.http_agent(), &url, request.config)?;
+        let bytes = get_with_agent(self.http.agent(), &url, request.config)?;
         decode_candle_page(&bytes, request.period, request.now_millis)
     }
 }
@@ -91,8 +92,8 @@ impl BybitHttpClient {
 /// # Errors
 /// Returns an error only when both Linear and Spot catalog fetches fail.
 pub fn fetch_catalog(config: BybitHttpConfig) -> CryptoResult<BybitCatalog> {
-    static AGENT: OnceLock<HttpAgent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
 
     let mut instruments = Vec::new();
     let mut errors = Vec::new();
@@ -131,7 +132,7 @@ pub fn fetch_catalog(config: BybitHttpConfig) -> CryptoResult<BybitCatalog> {
 }
 
 fn fetch_segment_catalog(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     kind: BybitMarketKind,
     config: BybitHttpConfig,
 ) -> CryptoResult<Vec<crate::BybitInstrument>> {
@@ -206,23 +207,34 @@ fn extract_next_cursor(bytes: &[u8]) -> Option<String> {
 }
 
 pub(crate) fn get_with_agent(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     url: &str,
     config: BybitHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
-    agent
-        .get_bytes(url, config.timeout, config.maximum_bytes)
+    let mut response = agent
+        .get(url)
+        .config()
+        .timeout_global(Some(config.timeout))
+        .build()
+        .call()
         .map_err(|error| {
             CryptoError::Transport(match error {
-                HttpClientError::StatusCode(code) => {
-                    format!("bybit HTTP request failed (HTTP {code})")
-                }
-                HttpClientError::Timeout => "bybit HTTP request timed out".to_string(),
-                HttpClientError::Unreadable => "bybit HTTP response is unreadable".to_string(),
-                HttpClientError::ResponseTooLarge => {
-                    "bybit HTTP response exceeds the bound".to_string()
-                }
+                ureq::Error::StatusCode(code) => format!("bybit HTTP request failed (HTTP {code})"),
+                ureq::Error::Timeout(_) => "bybit HTTP request timed out".to_string(),
                 _ => "bybit HTTP request failed".to_string(),
             })
-        })
+        })?;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(config.maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CryptoError::Transport("bybit HTTP response is unreadable".to_string()))?;
+    if bytes.len() > config.maximum_bytes {
+        return Err(CryptoError::Transport(
+            "bybit HTTP response exceeds the bound".to_string(),
+        ));
+    }
+    Ok(bytes)
 }

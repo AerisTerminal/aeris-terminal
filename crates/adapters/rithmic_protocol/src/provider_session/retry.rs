@@ -5,8 +5,7 @@ use crate::{
     RithmicProviderRuntimeError, RithmicProviderRuntimeState, SessionGeneration,
 };
 use aeris_platform_runtime::{CredentialVault, PowerEvent};
-use std::{error::Error, fmt};
-use web_time::Instant;
+use std::{error::Error, fmt, time::Instant};
 
 /// One scheduled transient reconnect ticket for a retired session generation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

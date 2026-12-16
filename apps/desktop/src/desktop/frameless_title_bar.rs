@@ -30,8 +30,6 @@ pub(super) const fn title_bar_placement(
 ) -> TitleBarPlacement {
     if fullscreen {
         TitleBarPlacement::Hidden
-    } else if cfg!(target_family = "wasm") {
-        TitleBarPlacement::Docked
     } else if window_frame.frameless() {
         TitleBarPlacement::Frameless
     } else {

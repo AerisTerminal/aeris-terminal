@@ -9,8 +9,6 @@
 
 pub(crate) use aeris_hyperliquid_market_adapter::display_depth as hyperliquid_display_depth;
 
-pub(crate) type ProviderOpResult<T = ()> = Result<T, String>;
-
 mod aggregated_crypto;
 mod aggregated_crypto_venues;
 mod binance;
@@ -169,7 +167,7 @@ pub fn migrate_retained_provider_display_symbol(
 
 #[cfg(test)]
 pub(crate) struct ScriptedClock {
-    origin: web_time::Instant,
+    origin: std::time::Instant,
     elapsed: std::sync::Mutex<std::time::Duration>,
     wall_nanos: std::sync::atomic::AtomicI64,
 }
@@ -178,7 +176,7 @@ pub(crate) struct ScriptedClock {
 impl ScriptedClock {
     pub(crate) fn new(wall_nanos: i64) -> Self {
         Self {
-            origin: web_time::Instant::now(),
+            origin: std::time::Instant::now(),
             elapsed: std::sync::Mutex::new(std::time::Duration::ZERO),
             wall_nanos: std::sync::atomic::AtomicI64::new(wall_nanos),
         }
@@ -195,7 +193,7 @@ impl ScriptedClock {
 
 #[cfg(test)]
 impl aeris_market_runtime::plugin::Clock for ScriptedClock {
-    fn monotonic(&self) -> web_time::Instant {
+    fn monotonic(&self) -> std::time::Instant {
         self.origin + *self.elapsed.lock().expect("scripted clock lock")
     }
 

@@ -9,9 +9,8 @@ use std::{
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use crate::engine::{
     ClientId, ConsumerId, ConsumerIdentity, ConsumerResourceClass, EngineError, GenerationId,
@@ -143,7 +142,6 @@ pub const MAXIMUM_RECENT_LADDER_TRADES: usize = 65_536;
 pub const RECENT_LADDER_TRADE_RETENTION_NANOS: i64 = 8 * 60 * 1_000_000_000;
 
 type Reply<T> = SyncSender<Result<T, String>>;
-pub(crate) type MarketOpResult<T = ()> = Result<T, String>;
 
 /// Cloneable command boundary for the desktop-owned market coordinator.
 #[derive(Clone)]
@@ -263,8 +261,6 @@ struct MarketRuntime {
     outbox: Arc<outbox::ConsumerOutbox>,
     recording: Arc<recording::MarketRecording>,
     recording_replays: Arc<recording::RecordingReplays>,
-    #[cfg(target_family = "wasm")]
-    web_coordinator_id: u64,
 }
 
 /// Bounded in-process TTL cache for provider open-interest series so multiple panes sharing an
@@ -1049,57 +1045,6 @@ impl ProviderStartHandle<'_> {
         spec: ProviderRuntimeSpec,
     ) -> Result<StartedProviderRuntime, String> {
         ProviderRuntimeRegistry::start_history_runtime(spec, self.completions, self.active_workers)
-    }
-
-    /// Starts a browser-cooperative async history worker on `wasm32` using `fetch`.
-    #[cfg(target_family = "wasm")]
-    pub fn start_web_history_runtime<F, Fut>(&self, fetch: F) -> StartedProviderRuntime
-    where
-        F: Fn(HistoryRequest) -> Fut + 'static,
-        Fut: std::future::Future<Output = MarketOpResult<HistorySnapshot>> + 'static,
-    {
-        let cancellation = Arc::new(AtomicBool::new(false));
-        let lifecycle = Arc::new(ProviderRuntimeLifecycle::default());
-        let (history_tx, history_rx) = mpsc::sync_channel::<HistoryRequest>(HISTORY_CAPACITY);
-        let completions = self.completions.clone();
-        let cancel = Arc::clone(&cancellation);
-        wasm_bindgen_futures::spawn_local(async move {
-            while !cancel.load(Ordering::Acquire) {
-                let mut processed = false;
-                while let Ok(request) = history_rx.try_recv() {
-                    processed = true;
-                    if cancel.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let result = if request.stop.load(Ordering::Acquire) {
-                        Err("history request cancelled before fetch".to_string())
-                    } else {
-                        fetch(request.clone()).await
-                    };
-                    let completion = Command::HistoryCompleted(
-                        request.series,
-                        request.provider_generation,
-                        request.range,
-                        result,
-                        request.ticket,
-                    );
-                    if completions.try_send(completion).is_err() {
-                        aeris_observability::diagnostic!(
-                            "Aeris web history completion channel unavailable"
-                        );
-                    }
-                }
-                if !processed {
-                    aeris_platform_runtime::sleep_ms(20).await;
-                }
-            }
-        });
-        StartedProviderRuntime {
-            history: history_tx,
-            cancellation,
-            lifecycle,
-            workers: Vec::new(),
-        }
     }
 
     #[must_use]
@@ -1988,12 +1933,6 @@ pub fn coordinator_performance_baseline() -> Result<serde_json::Value, String> {
 pub fn bridge_wake_performance() -> Result<serde_json::Value, String> {
     coordinator::bridge_wake_performance()
 }
-#[cfg(target_family = "wasm")]
-use coordinator::{
-    Coordinator, OwnedCoordinatorChannels, register_web_coordinator, shutdown_web_coordinator,
-    step_web_coordinator,
-};
-#[cfg(not(target_family = "wasm"))]
 use coordinator::{Coordinator, OwnedCoordinatorChannels, spawn_coordinator};
 
 fn try_enqueue_history(

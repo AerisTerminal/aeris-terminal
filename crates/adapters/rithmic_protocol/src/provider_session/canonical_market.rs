@@ -10,8 +10,7 @@ use aeris_market_data::{
 };
 use aeris_observability::diagnostic;
 use std::collections::BTreeSet;
-use std::time::Duration;
-use web_time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{
     AggressorSide, BTreeMap, BookSide, DecodedDepthByOrderEndEvent, DecodedMarketMessage,

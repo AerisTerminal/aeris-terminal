@@ -5,8 +5,11 @@
 //! retained catalog (selection identity) with the statistics (keyed by exact wire coin);
 //! markets without statistics, such as builder perps, are not listed.
 
-use std::{cmp::Reverse, collections::BTreeMap, time::Duration};
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use crate::{
     FUNDING_INTERVAL_SECONDS, FUNDING_RATE_SCALE, HyperliquidCatalog, HyperliquidHttpConfig,

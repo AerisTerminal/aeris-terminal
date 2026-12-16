@@ -23,9 +23,8 @@ use std::{
     fmt,
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::{Arc, atomic::AtomicBool},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 const PROVIDER_ID: &str = "rithmic";
 const MAXIMUM_REPLAY_BARS: usize = 10_000;

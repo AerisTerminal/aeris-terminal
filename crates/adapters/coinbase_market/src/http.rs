@@ -1,6 +1,7 @@
 //! Coinbase Advanced Trade public HTTPS client (products catalog, candles, recent trades).
 
 use std::{
+    io::Read,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use std::{
 
 use aeris_crypto_common::{CryptoError, CryptoResult};
 use aeris_market_data::{BarPeriod, MarketTrade};
-use aeris_platform_runtime::{CancellableHttpClient, HttpAgent, HttpClientError};
+use aeris_platform_runtime::CancellableHttpClient;
 
 use crate::{
     candles::{
@@ -98,7 +99,7 @@ impl CoinbaseHttpClient {
             "{COINBASE_REST_URL}/products/{product_id}/candles?start={start_secs}&end={end_secs}&granularity={granularity}&limit={cap}"
         );
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.http_agent(), &url, config)?;
+        let bytes = get_with_agent(self.http.agent(), &url, config)?;
         decode_candle_page(&bytes, period, now_millis)
     }
 
@@ -129,7 +130,7 @@ impl CoinbaseHttpClient {
         let cap = limit.clamp(1, MAXIMUM_TICKER_TRADES);
         let url = format!("{COINBASE_REST_URL}/products/{product_id}/ticker?limit={cap}");
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.http_agent(), &url, config)?;
+        let bytes = get_with_agent(self.http.agent(), &url, config)?;
         decode_ticker_trades(
             &bytes,
             instrument_id,
@@ -146,8 +147,8 @@ impl CoinbaseHttpClient {
 /// # Errors
 /// Returns an error if the catalog cannot be fetched or contains no usable instruments.
 pub fn fetch_catalog(config: CoinbaseHttpConfig) -> CryptoResult<CoinbaseCatalog> {
-    static AGENT: OnceLock<HttpAgent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
 
     let mut instruments = Vec::new();
     let mut cursor: Option<String> = None;
@@ -179,25 +180,38 @@ pub fn fetch_catalog(config: CoinbaseHttpConfig) -> CryptoResult<CoinbaseCatalog
 }
 
 pub(crate) fn get_with_agent(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     url: &str,
     config: CoinbaseHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
-    agent
-        .get_bytes(url, config.timeout, config.maximum_bytes)
+    let mut response = agent
+        .get(url)
+        .config()
+        .timeout_global(Some(config.timeout))
+        .build()
+        .call()
         .map_err(|error| {
             CryptoError::Transport(match error {
-                HttpClientError::StatusCode(code) => {
+                ureq::Error::StatusCode(code) => {
                     format!("coinbase HTTP request failed (HTTP {code})")
                 }
-                HttpClientError::Timeout => "coinbase HTTP request timed out".to_string(),
-                HttpClientError::Unreadable => "coinbase HTTP response is unreadable".to_string(),
-                HttpClientError::ResponseTooLarge => {
-                    "coinbase HTTP response exceeds the bound".to_string()
-                }
+                ureq::Error::Timeout(_) => "coinbase HTTP request timed out".to_string(),
                 _ => "coinbase HTTP request failed".to_string(),
             })
-        })
+        })?;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(config.maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CryptoError::Transport("coinbase HTTP response is unreadable".to_string()))?;
+    if bytes.len() > config.maximum_bytes {
+        return Err(CryptoError::Transport(
+            "coinbase HTTP response exceeds the bound".to_string(),
+        ));
+    }
+    Ok(bytes)
 }
 
 #[cfg(test)]

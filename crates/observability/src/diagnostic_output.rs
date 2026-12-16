@@ -13,9 +13,8 @@ use std::{
         mpsc::{self, Receiver, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
 
@@ -208,19 +207,11 @@ fn try_send_line(sender: &SyncSender<Command>, dropped: &AtomicU64, text: String
 }
 
 fn write_stderr_line(message: &str) {
-    #[cfg(target_family = "wasm")]
-    web_sys::console::log_1(&message.into());
-    #[cfg(not(target_family = "wasm"))]
     let _ = writeln!(io::stderr().lock(), "{message}");
 }
 
 fn formatted_line(message: &str) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_nanos()).ok())
-        .unwrap_or(0);
-    let timestamp = DateTime::<Utc>::from_timestamp_nanos(nanos);
+    let timestamp: DateTime<Utc> = SystemTime::now().into();
     let current = thread::current();
     let thread_name = current.name().unwrap_or("unnamed");
     format!(

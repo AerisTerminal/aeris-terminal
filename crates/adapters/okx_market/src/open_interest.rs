@@ -56,11 +56,11 @@ pub fn fetch_swap_open_interest(
     maximum_points: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<OpenInterestSample>, String> {
-    static AGENT: OnceLock<aeris_platform_runtime::HttpAgent> = OnceLock::new();
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if stop.load(Ordering::Acquire) {
         return Err("OKX open interest request was cancelled".to_string());
     }
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
     let config = OkxHttpConfig::default();
     let oi_period = okx_oi_period(period);
     let cap = maximum_points.clamp(1, MAXIMUM_OKX_OI_POINTS);

@@ -3,9 +3,8 @@
 use std::{
     fmt,
     sync::atomic::{AtomicI64, Ordering},
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Wall time used for durable event stamps and monotonic time used for deadlines.
 pub trait Clock: Send + Sync + fmt::Debug {

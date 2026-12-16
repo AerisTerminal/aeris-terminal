@@ -1,52 +1,31 @@
 //! One bounded process-wide resolver. OS DNS may block, but callers never do
 //! past their deadline and timed-out calls never create replacement threads.
-#[cfg(not(target_family = "wasm"))]
-use std::sync::atomic::Ordering;
-use std::{io, net::SocketAddr, sync::atomic::AtomicBool};
-#[cfg(not(target_family = "wasm"))]
 use std::{
-    net::ToSocketAddrs,
-    sync::{OnceLock, mpsc},
+    io,
+    net::{SocketAddr, ToSocketAddrs},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
-#[cfg(not(target_family = "wasm"))]
 const POLL: Duration = Duration::from_millis(20);
 type Resolution = io::Result<Vec<SocketAddr>>;
-#[cfg(not(target_family = "wasm"))]
 struct Request {
     host: String,
     port: u16,
     deadline: Instant,
     reply: mpsc::SyncSender<Resolution>,
 }
-#[cfg(not(target_family = "wasm"))]
 static RESOLVER: OnceLock<io::Result<mpsc::SyncSender<Request>>> = OnceLock::new();
 
 /// Resolves at most sixteen addresses using a single worker and one queued request.
 ///
 /// # Errors
 /// Returns timeout, cancellation, queue-capacity, or OS resolution errors.
-#[cfg(target_family = "wasm")]
-pub fn resolve_addresses(
-    _host: &str,
-    _port: u16,
-    _deadline: Instant,
-    _stop: Option<&AtomicBool>,
-) -> Resolution {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "raw DNS resolution is unavailable in browser builds",
-    ))
-}
-
-/// Resolves at most sixteen addresses using a single worker and one queued request.
-///
-/// # Errors
-/// Returns timeout, cancellation, queue-capacity, or OS resolution errors.
-#[cfg(not(target_family = "wasm"))]
 pub fn resolve_addresses(
     host: &str,
     port: u16,
@@ -76,7 +55,6 @@ pub fn resolve_addresses(
     resolve_with(resolver, host, port, deadline, stop)
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn resolve_with(
     resolver: &mpsc::SyncSender<Request>,
     host: &str,
@@ -109,7 +87,6 @@ fn resolve_with(
     wait_dns_reply(&receiver, deadline, stop)
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn check_dns_deadline(deadline: Instant, stop: Option<&AtomicBool>) -> io::Result<()> {
     if stop.is_some_and(|stop| stop.load(Ordering::Acquire)) {
         Err(io::Error::new(io::ErrorKind::Interrupted, "DNS cancelled"))
@@ -123,7 +100,6 @@ fn check_dns_deadline(deadline: Instant, stop: Option<&AtomicBool>) -> io::Resul
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn enqueue_dns_request(
     resolver: &mpsc::SyncSender<Request>,
     mut request: Request,
@@ -151,7 +127,6 @@ fn enqueue_dns_request(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn wait_dns_reply(
     receiver: &mpsc::Receiver<Resolution>,
     deadline: Instant,

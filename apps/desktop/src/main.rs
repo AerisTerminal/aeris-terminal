@@ -2,64 +2,17 @@
     all(target_os = "windows", not(debug_assertions)),
     windows_subsystem = "windows"
 )]
-#![cfg_attr(target_family = "wasm", no_main)]
 #![deny(clippy::let_underscore_must_use, clippy::let_underscore_future)]
 
-//! Native executable and WebAssembly browser entry point.
+//! Native executable entry point.
 
-#[cfg(not(target_family = "wasm"))]
 use mimalloc::MiMalloc;
 
-#[cfg(not(target_family = "wasm"))]
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
 mod desktop;
 
-#[cfg(target_family = "wasm")]
-fn web_data_root_mode() -> aeris_platform_runtime::DataRootMode {
-    let is_local_validation = web_sys::window().is_some_and(|window| {
-        let location = window.location();
-        let host = location.hostname().unwrap_or_default();
-        let search = location.search().unwrap_or_default();
-        matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
-            && search
-                .trim_start_matches('?')
-                .split('&')
-                .any(|pair| pair == "aeris_validation=1")
-    });
-    if is_local_validation {
-        aeris_platform_runtime::DataRootMode::Validation {
-            root: std::path::PathBuf::from("/aeris/web/validation"),
-        }
-    } else {
-        aeris_platform_runtime::DataRootMode::Production
-    }
-}
-
-#[cfg(target_family = "wasm")]
-#[wasm_bindgen::prelude::wasm_bindgen(start)]
-pub fn start() {
-    gpui_platform::web_init();
-    let mode = web_data_root_mode();
-    let data_root = match aeris_platform_runtime::initialize_data_root(mode) {
-        Ok(root) => root,
-        Err(error) => {
-            aeris_observability::diagnostic!("Aeris web data root failed: {error}");
-            return;
-        }
-    };
-    let instance_lock = match aeris_platform_runtime::InstanceLock::acquire(data_root) {
-        Ok(lock) => lock,
-        Err(error) => {
-            aeris_observability::diagnostic!("Aeris web instance lock failed: {error}");
-            return;
-        }
-    };
-    desktop::run(Vec::new(), instance_lock);
-}
-
-#[cfg(not(target_family = "wasm"))]
 fn startup_error(message: &str, code: i32) -> ! {
     aeris_observability::diagnostic!("{message}");
     if let Err(error) = aeris_platform_runtime::message_box("Aeris Terminal", message) {
@@ -69,7 +22,6 @@ fn startup_error(message: &str, code: i32) -> ! {
     std::process::exit(code);
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn main() {
     let parsed = aeris_platform_runtime::parse_data_root_arguments(std::env::args_os().skip(1))
         .unwrap_or_else(|error| {
@@ -128,7 +80,6 @@ fn main() {
     desktop::run(parsed.command_arguments, instance_lock);
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn acquire_instance(
     data_root: &aeris_platform_runtime::DataRoot,
     readiness: bool,
@@ -152,7 +103,6 @@ fn acquire_instance(
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn report_startup(logs_directory: &std::path::Path, identity: &str, generation: u64) {
     aeris_observability::diagnostic!(
         "Aeris desktop {} started: release={} install_generation={} platform={}-{} pid={}",

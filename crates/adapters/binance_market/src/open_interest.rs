@@ -6,8 +6,8 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::{SystemTime, UNIX_EPOCH},
 };
-use web_time::{SystemTime, UNIX_EPOCH};
 
 use aeris_market_data::BarPeriod;
 use aeris_platform_runtime::CancellableHttpClient;
@@ -57,11 +57,11 @@ pub fn fetch_usdm_open_interest(
     maximum_points: usize,
     stop: &Arc<AtomicBool>,
 ) -> Result<Vec<OpenInterestSample>, String> {
-    static AGENT: OnceLock<aeris_platform_runtime::HttpAgent> = OnceLock::new();
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
     if stop.load(Ordering::Acquire) {
         return Err("Binance open interest request was cancelled".to_string());
     }
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
     let config = BinanceHttpConfig::default();
     let oi_period = binance_oi_period(period);
     let cap = maximum_points.clamp(1, MAXIMUM_BINANCE_OI_POINTS);

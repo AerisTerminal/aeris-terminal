@@ -5,9 +5,8 @@
 use std::{
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use web_time::Instant;
 
 use aeris_observability::diagnostic;
 use aeris_release_lifecycle::DownloadOfferError;

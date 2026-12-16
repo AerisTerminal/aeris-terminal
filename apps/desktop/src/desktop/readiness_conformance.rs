@@ -42,10 +42,9 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
     thread,
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{Pid, ProcessesToUpdate, System};
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 
 const BURST_UPDATES: usize = 10_000;
 
@@ -1150,8 +1149,7 @@ mod tests {
         collect_generation_fencing_evidence, collect_history_gap_evidence, endurance_evidence,
         file_sha256_hex, recorded_gate, write_endurance_evidence_atomically,
     };
-    use std::time::Duration;
-    use web_time::{SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     fn write_json(path: &std::path::Path, value: &serde_json::Value) {
         std::fs::write(

@@ -508,7 +508,7 @@ impl Coordinator<'_> {
                     super::DemandWaiter {
                         consumer_id,
                         generation,
-                        started_at: web_time::Instant::now(),
+                        started_at: std::time::Instant::now(),
                     },
                     &reply,
                 );

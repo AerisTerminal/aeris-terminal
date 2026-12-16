@@ -401,12 +401,15 @@ impl TradingStore {
         let stop = Arc::clone(&self.stop);
         #[cfg(test)]
         let counts = self.counts.clone();
-        #[cfg(target_family = "wasm")]
-        {
-            drop(receive_timeout);
-            wasm_bindgen_futures::spawn_local(async move {
+        let bridge = std::thread::Builder::new()
+            .name("aeris-trading-desktop-bridge".into())
+            .spawn(move || {
                 while !stop.load(Ordering::Acquire) {
-                    while let Some(update) = subscription.try_recv() {
+                    if let Some(update) = subscription.recv_timeout(receive_timeout) {
+                        #[cfg(test)]
+                        if let Some(counts) = &counts {
+                            counts.received_sets.fetch_add(1, Ordering::Relaxed);
+                        }
                         let notify = {
                             let mut state = slot
                                 .lock()
@@ -414,51 +417,24 @@ impl TradingStore {
                             state.offer(update)
                         };
                         if notify {
-                            wake();
-                        }
-                    }
-                    aeris_platform_runtime::sleep_ms(16).await;
-                }
-            });
-            Ok(())
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let bridge = std::thread::Builder::new()
-                .name("aeris-trading-desktop-bridge".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        if let Some(update) = subscription.recv_timeout(receive_timeout) {
                             #[cfg(test)]
                             if let Some(counts) = &counts {
-                                counts.received_sets.fetch_add(1, Ordering::Relaxed);
+                                counts.trading_wakes.fetch_add(1, Ordering::Relaxed);
                             }
-                            let notify = {
-                                let mut state = slot
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                state.offer(update)
-                            };
-                            if notify {
-                                #[cfg(test)]
-                                if let Some(counts) = &counts {
-                                    counts.trading_wakes.fetch_add(1, Ordering::Relaxed);
-                                }
-                                wake();
-                            }
-                        } else {
-                            #[cfg(test)]
-                            if let Some(tick) = &timeout_tick {
-                                let _receiver_retired = tick.send(()).is_err();
-                            }
+                            wake();
+                        }
+                    } else {
+                        #[cfg(test)]
+                        if let Some(tick) = &timeout_tick {
+                            let _receiver_retired = tick.send(()).is_err();
                         }
                     }
-                    // Dropping the subscription unsubscribes on the owner thread.
-                })
-                .map_err(TradingBridgeStartError::Spawn)?;
-            self.bridge = Some(bridge);
-            Ok(())
-        }
+                }
+                // Dropping the subscription unsubscribes on the owner thread.
+            })
+            .map_err(TradingBridgeStartError::Spawn)?;
+        self.bridge = Some(bridge);
+        Ok(())
     }
 
     /// Nonblocking on the UI thread. A lagged event is an authoritative resync.
@@ -1937,7 +1913,7 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("initial publication woke UI");
         assert!(store.drain().is_some());
-        let started = web_time::Instant::now();
+        let started = std::time::Instant::now();
         store
             .stop()
             .expect("bridge join")

@@ -4,19 +4,15 @@
 //! `SQLITE_OPEN_READ_ONLY`. Orders keyset-scan rowid; closed trades keyset-scan exit time
 //! and fill identity. Each page has at most [`MAXIMUM_HISTORY_PAGE`] rows.
 
-#[cfg(not(target_family = "wasm"))]
 use crate::store::{order_history_page, trade_history_page};
 use crate::{Order, TradeRoundTrip, TradingAccountId};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_family = "wasm"))]
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
-#[cfg(not(target_family = "wasm"))]
 use std::thread::{self, JoinHandle};
 
 /// A history page holds at most this many rows.
 pub const MAXIMUM_HISTORY_PAGE: usize = 500;
 /// History requests waiting on the single reader thread.
-#[cfg(not(target_family = "wasm"))]
 const HISTORY_REQUEST_CAPACITY: usize = 32;
 
 /// A paged query over the durable order history.
@@ -68,7 +64,6 @@ pub struct TradeHistoryPage {
     pub next: Option<TradeHistoryCursor>,
 }
 
-#[cfg(not(target_family = "wasm"))]
 enum HistoryRequest {
     Query(HistoryQuery, SyncSender<Result<HistoryPage, String>>),
     Trades(
@@ -80,12 +75,8 @@ enum HistoryRequest {
 
 /// The single history reader thread holding a read-only connection to the trading store.
 pub struct HistoryReader {
-    #[cfg(not(target_family = "wasm"))]
     requests: SyncSender<HistoryRequest>,
-    #[cfg(not(target_family = "wasm"))]
     worker: Option<JoinHandle<()>>,
-    #[cfg(target_family = "wasm")]
-    _marker: (),
 }
 
 impl HistoryReader {
@@ -93,17 +84,7 @@ impl HistoryReader {
     ///
     /// # Errors
     /// Returns an error when the database cannot be opened read-only or the thread fails.
-    #[cfg(target_family = "wasm")]
-    pub fn start(_path: &Path) -> crate::StoreOpResult<Self> {
-        Ok(Self { _marker: () })
-    }
-
-    /// Opens the store read-only and starts the reader thread.
-    ///
-    /// # Errors
-    /// Returns an error when the database cannot be opened read-only or the thread fails.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn start(path: &Path) -> crate::StoreOpResult<Self> {
+    pub fn start(path: &Path) -> Result<Self, String> {
         let connection = crate::store::open_read_only(path)?;
         let (requests, receiver) = mpsc::sync_channel(HISTORY_REQUEST_CAPACITY);
         let worker = thread::Builder::new()
@@ -120,20 +101,7 @@ impl HistoryReader {
     ///
     /// # Errors
     /// Returns an error when the reader queue is full, the reader stopped, or the read fails.
-    #[cfg(target_family = "wasm")]
-    pub fn query(&self, _query: HistoryQuery) -> crate::StoreOpResult<HistoryPage> {
-        Ok(HistoryPage {
-            orders: Vec::new(),
-            next: None,
-        })
-    }
-
-    /// Reads one page of order history.
-    ///
-    /// # Errors
-    /// Returns an error when the reader queue is full, the reader stopped, or the read fails.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn query(&self, query: HistoryQuery) -> crate::StoreOpResult<HistoryPage> {
+    pub fn query(&self, query: HistoryQuery) -> Result<HistoryPage, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.requests
             .try_send(HistoryRequest::Query(query, reply_tx))
@@ -149,18 +117,7 @@ impl HistoryReader {
     }
 
     /// Reads a bounded page of closed trades on the same read-only worker.
-    #[cfg(target_family = "wasm")]
-    pub fn trades(&self, _query: TradeHistoryQuery) -> crate::StoreOpResult<TradeHistoryPage> {
-        Ok(TradeHistoryPage {
-            trades: Vec::new(),
-            instruments: Vec::new(),
-            next: None,
-        })
-    }
-
-    /// Reads a bounded page of closed trades on the same read-only worker.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn trades(&self, query: TradeHistoryQuery) -> crate::StoreOpResult<TradeHistoryPage> {
+    pub fn trades(&self, query: TradeHistoryQuery) -> Result<TradeHistoryPage, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.requests
             .try_send(HistoryRequest::Trades(query, reply_tx))
@@ -176,12 +133,9 @@ impl HistoryReader {
     }
 
     fn stop(&mut self) {
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let _ = self.requests.try_send(HistoryRequest::Stop);
-            if let Some(worker) = self.worker.take() {
-                let _ = worker.join();
-            }
+        let _ = self.requests.try_send(HistoryRequest::Stop);
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -192,7 +146,6 @@ impl Drop for HistoryReader {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn run_reader(connection: &rusqlite::Connection, requests: &Receiver<HistoryRequest>) {
     while let Ok(request) = requests.recv() {
         match request {

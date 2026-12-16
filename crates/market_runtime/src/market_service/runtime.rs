@@ -10,13 +10,10 @@ use super::{
     ProviderRuntimeSpec, ProviderStartHandle, QuoteSubscription, Reply, ScanProviderMarkets,
     ScreenProviderMarkets, SearchProviderInstruments, SelectProviderInstrument,
     StartedProviderRuntime, StreamRequirements, StudyInstanceId, SyncSender, TrySendError,
-    Viewport, WorkspaceId, id, mpsc, thread, validate_provider_instrument, validate_provider_scan,
-    validate_provider_screen, validate_provider_search, validate_provider_selection,
+    Viewport, WorkspaceId, id, mpsc, spawn_coordinator, spawn_history_worker, thread,
+    validate_provider_instrument, validate_provider_scan, validate_provider_screen,
+    validate_provider_search, validate_provider_selection,
 };
-#[cfg(target_family = "wasm")]
-use super::{register_web_coordinator, shutdown_web_coordinator, step_web_coordinator};
-#[cfg(not(target_family = "wasm"))]
-use super::{spawn_coordinator, spawn_history_worker};
 use crate::ProviderPresentationDescriptor;
 use aeris_trading::market::{MarketFeedError, QuoteInterest, QuoteInterestSink};
 
@@ -34,61 +31,6 @@ struct RuntimeWorkers {
     shutdown: Arc<AtomicBool>,
     active_provider_workers: Arc<Mutex<BTreeSet<String>>>,
     workers: Vec<thread::JoinHandle<()>>,
-    #[cfg(target_family = "wasm")]
-    web_coordinator_id: u64,
-}
-
-#[cfg(target_family = "wasm")]
-fn start_coordinator_workers(
-    engine: MarketEngine,
-    owned_channels: OwnedCoordinatorChannels,
-    commands: SyncSender<Command>,
-    shutdown: Arc<AtomicBool>,
-    active_provider_workers: Arc<Mutex<BTreeSet<String>>>,
-) -> Result<RuntimeWorkers, MarketServiceError> {
-    let coordinator_id = register_web_coordinator(
-        engine,
-        owned_channels,
-        Arc::clone(&shutdown),
-        Arc::new(super::clock::SystemClock),
-    );
-    wasm_bindgen_futures::spawn_local(async move {
-        while step_web_coordinator(coordinator_id) {
-            aeris_platform_runtime::sleep_ms(16).await;
-        }
-    });
-    Ok(RuntimeWorkers {
-        commands,
-        shutdown,
-        active_provider_workers,
-        workers: Vec::new(),
-        web_coordinator_id: coordinator_id,
-    })
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn start_coordinator_workers(
-    engine: MarketEngine,
-    owned_channels: OwnedCoordinatorChannels,
-    commands: SyncSender<Command>,
-    shutdown: Arc<AtomicBool>,
-    active_provider_workers: Arc<Mutex<BTreeSet<String>>>,
-) -> Result<RuntimeWorkers, MarketServiceError> {
-    let workers = vec![
-        spawn_coordinator(
-            engine,
-            owned_channels,
-            Arc::clone(&shutdown),
-            Arc::new(super::clock::SystemClock),
-        )
-        .map_err(MarketServiceError::WorkerSpawnFailed)?,
-    ];
-    Ok(RuntimeWorkers {
-        commands,
-        shutdown,
-        active_provider_workers,
-        workers,
-    })
 }
 
 impl RuntimeChannels {
@@ -214,44 +156,24 @@ impl ProviderRuntimeRegistry {
         let cancellation = Arc::new(AtomicBool::new(false));
         let lifecycle = Arc::new(ProviderRuntimeLifecycle::default());
         let (history_tx, history_rx) = mpsc::sync_channel(HISTORY_CAPACITY);
-        #[cfg(target_family = "wasm")]
-        {
-            drop((spec, completions, active_workers));
-            let cancel = Arc::clone(&cancellation);
-            wasm_bindgen_futures::spawn_local(async move {
-                while !cancel.load(Ordering::Acquire) {
-                    while history_rx.try_recv().is_ok() {}
-                    aeris_platform_runtime::sleep_ms(100).await;
-                }
-            });
-            Ok(StartedProviderRuntime {
-                history: history_tx,
-                cancellation,
-                lifecycle,
-                workers: Vec::new(),
-            })
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let history_worker = spawn_history_worker(
-                spec.descriptor.capabilities.history.worker,
-                spec.history
-                    .ok_or_else(|| "Provider history source is unavailable".to_string())?,
-                super::history::HistoryChannels {
-                    requests: history_rx,
-                    completions: completions.clone(),
-                },
-                Arc::clone(&cancellation),
-                lifecycle.history_backfill_preempt(),
-                Arc::clone(active_workers),
-            )?;
-            Ok(StartedProviderRuntime {
-                history: history_tx,
-                cancellation,
-                lifecycle,
-                workers: vec![history_worker],
-            })
-        }
+        let history_worker = spawn_history_worker(
+            spec.descriptor.capabilities.history.worker,
+            spec.history
+                .ok_or_else(|| "Provider history source is unavailable".to_string())?,
+            super::history::HistoryChannels {
+                requests: history_rx,
+                completions: completions.clone(),
+            },
+            Arc::clone(&cancellation),
+            lifecycle.history_backfill_preempt(),
+            Arc::clone(active_workers),
+        )?;
+        Ok(StartedProviderRuntime {
+            history: history_tx,
+            cancellation,
+            lifecycle,
+            workers: vec![history_worker],
+        })
     }
 
     pub(super) fn dispatch(&self) -> ProviderDispatch<'_> {
@@ -889,28 +811,34 @@ impl MarketService {
             &start_context,
         )
         .map_err(MarketServiceError::Detail)?;
-        let owned_channels = OwnedCoordinatorChannels {
-            commands: command_rx,
-            providers: provider_registry,
-            liquidation_breakdowns,
-            open_interest_cache: Arc::clone(&channels.open_interest_cache),
-            quote_releases: Arc::clone(&channels.releases),
-            quotes: Arc::clone(&channels.latest),
-            trading_feed: Arc::clone(&channels.trading_feed),
-            outbox: Arc::clone(&channels.outbox),
-            recording: Arc::clone(&channels.recording),
-        };
-        let runtime_workers = start_coordinator_workers(
-            engine,
-            owned_channels,
-            command_tx,
-            shutdown,
-            active_provider_workers,
-        )?;
+        let workers = vec![
+            spawn_coordinator(
+                engine,
+                OwnedCoordinatorChannels {
+                    commands: command_rx,
+                    providers: provider_registry,
+                    liquidation_breakdowns,
+                    open_interest_cache: Arc::clone(&channels.open_interest_cache),
+                    quote_releases: Arc::clone(&channels.releases),
+                    quotes: Arc::clone(&channels.latest),
+                    trading_feed: Arc::clone(&channels.trading_feed),
+                    outbox: Arc::clone(&channels.outbox),
+                    recording: Arc::clone(&channels.recording),
+                },
+                Arc::clone(&shutdown),
+                Arc::new(super::clock::SystemClock),
+            )
+            .map_err(MarketServiceError::WorkerSpawnFailed)?,
+        ];
         let (provider_auth, broker_venue_runners) =
             Self::build_registries(auth_adapters, broker_venues)?;
         Ok(Self::build_market_service(
-            runtime_workers,
+            RuntimeWorkers {
+                commands: command_tx,
+                shutdown,
+                active_provider_workers,
+                workers,
+            },
             start_context,
             provider_auth,
             broker_venue_runners,
@@ -996,8 +924,6 @@ impl MarketService {
             shutdown,
             active_provider_workers,
             workers,
-            #[cfg(target_family = "wasm")]
-            web_coordinator_id,
         } = runtime_workers;
         let RuntimeChannels {
             releases: quote_releases,
@@ -1039,8 +965,6 @@ impl MarketService {
                 outbox,
                 recording,
                 recording_replays,
-                #[cfg(target_family = "wasm")]
-                web_coordinator_id,
             }),
         }
     }
@@ -1055,65 +979,56 @@ impl MarketService {
         self.runtime.outbox.notify_attached();
         // A full queue already makes the coordinator runnable.
         let _ = self.commands.try_send(Command::ProviderWake);
-        #[cfg(target_family = "wasm")]
-        {
-            drop(timeout);
-            shutdown_web_coordinator(self.runtime.web_coordinator_id);
-            return Ok(());
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let mut workers = self
-                .runtime
-                .workers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .take()
-                .ok_or(MarketServiceError::ShutdownInProgress)?;
-            let deadline = Instant::now()
-                .checked_add(timeout)
-                .ok_or(MarketServiceError::ShutdownDeadlineOverflow)?;
-            let mut panicked = Vec::new();
-            loop {
-                let mut index = 0;
-                while index < workers.len() {
-                    if workers[index].is_finished() {
-                        let worker = workers.swap_remove(index);
-                        let name = worker.thread().name().unwrap_or("unnamed").to_string();
-                        if worker.join().is_err() {
-                            panicked.push(name);
-                        }
-                    } else {
-                        index += 1;
+        let mut workers = self
+            .runtime
+            .workers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or(MarketServiceError::ShutdownInProgress)?;
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .ok_or(MarketServiceError::ShutdownDeadlineOverflow)?;
+        let mut panicked = Vec::new();
+        loop {
+            let mut index = 0;
+            while index < workers.len() {
+                if workers[index].is_finished() {
+                    let worker = workers.swap_remove(index);
+                    let name = worker.thread().name().unwrap_or("unnamed").to_string();
+                    if worker.join().is_err() {
+                        panicked.push(name);
                     }
+                } else {
+                    index += 1;
                 }
-                if workers.is_empty() {
-                    return if panicked.is_empty() {
-                        Ok(())
-                    } else {
-                        Err(MarketServiceError::ShutdownWorkersPanicked(panicked.join(", ")).into())
-                    };
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    let mut pending = workers
-                        .iter()
-                        .map(|worker| worker.thread().name().unwrap_or("unnamed"))
-                        .map(str::to_string)
-                        .collect::<BTreeSet<_>>();
-                    pending.extend(
-                        self.runtime
-                            .active_provider_workers
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .iter()
-                            .cloned(),
-                    );
-                    let pending = pending.into_iter().collect::<Vec<_>>().join(", ");
-                    return Err(MarketServiceError::ShutdownTimedOut(pending).into());
-                }
-                thread::sleep(Duration::from_millis(5).min(deadline.duration_since(now)));
             }
+            if workers.is_empty() {
+                return if panicked.is_empty() {
+                    Ok(())
+                } else {
+                    Err(MarketServiceError::ShutdownWorkersPanicked(panicked.join(", ")).into())
+                };
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                let mut pending = workers
+                    .iter()
+                    .map(|worker| worker.thread().name().unwrap_or("unnamed"))
+                    .map(str::to_string)
+                    .collect::<BTreeSet<_>>();
+                pending.extend(
+                    self.runtime
+                        .active_provider_workers
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .cloned(),
+                );
+                let pending = pending.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(MarketServiceError::ShutdownTimedOut(pending).into());
+            }
+            thread::sleep(Duration::from_millis(5).min(deadline.duration_since(now)));
         }
     }
 
@@ -1603,37 +1518,19 @@ impl MarketService {
         }
         let inbox = Arc::clone(&self.runtime.trading_feed);
         let shutdown = Arc::clone(&self.runtime.shutdown);
-        #[cfg(target_family = "wasm")]
-        {
-            drop(workers);
-            wasm_bindgen_futures::spawn_local(async move {
+        let worker = thread::Builder::new()
+            .name("aeris-trading-feed".into())
+            .spawn(move || {
                 while !shutdown.load(Ordering::Acquire) {
-                    while let Some(event) = inbox.try_receive() {
-                        if shutdown.load(Ordering::Acquire) {
-                            return;
-                        }
+                    if let Some(event) = inbox.receive_until_shutdown(&shutdown)
+                        && !shutdown.load(Ordering::Acquire)
+                    {
                         (link.events)(event);
                     }
-                    aeris_platform_runtime::sleep_ms(16).await;
                 }
-            });
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let worker = thread::Builder::new()
-                .name("aeris-trading-feed".into())
-                .spawn(move || {
-                    while !shutdown.load(Ordering::Acquire) {
-                        if let Some(event) = inbox.receive_until_shutdown(&shutdown)
-                            && !shutdown.load(Ordering::Acquire)
-                        {
-                            (link.events)(event);
-                        }
-                    }
-                })
-                .map_err(|error| error.to_string())?;
-            workers.push(worker);
-        }
+            })
+            .map_err(|error| error.to_string())?;
+        workers.push(worker);
         self.runtime.trading_feed.attach();
         // If the coordinator is already busy, its queued work will discover
         // the attachment at the start of the next turn.
@@ -1709,49 +1606,11 @@ impl MarketService {
         self.request_with_timeout(build, Duration::from_secs(5))
     }
 
-    #[cfg(target_family = "wasm")]
     fn request_with_timeout<T>(
         &self,
-        build: impl FnOnce(Reply<T>) -> super::MarketOpResult<Command>,
-        _timeout: Duration,
-    ) -> super::MarketOpResult<T> {
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let state = Arc::new(super::RequestState(std::sync::atomic::AtomicU8::new(0)));
-        let command = Command::Request(Box::new(build(reply_tx)?), Arc::clone(&state));
-        match self.commands.try_send(command) {
-            Ok(()) => {}
-            Err(TrySendError::Disconnected(_)) => {
-                return Err(MarketServiceError::CoordinatorUnavailable.into());
-            }
-            Err(TrySendError::Full(returned)) => {
-                self.pump_web_coordinator();
-                if self.commands.try_send(returned).is_err() {
-                    return Err(MarketServiceError::CoordinatorBusy.into());
-                }
-            }
-        }
-        self.pump_web_coordinator();
-        match reply_rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                Err(MarketServiceError::CoordinatorStopped.into())
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                if state.cancel() {
-                    Err(MarketServiceError::DeadlineCancelled.into())
-                } else {
-                    Err(MarketServiceError::DeadlineUnknown.into())
-                }
-            }
-        }
-    }
-
-    #[cfg(not(target_family = "wasm"))]
-    fn request_with_timeout<T>(
-        &self,
-        build: impl FnOnce(Reply<T>) -> super::MarketOpResult<Command>,
+        build: impl FnOnce(Reply<T>) -> Result<Command, String>,
         timeout: Duration,
-    ) -> super::MarketOpResult<T> {
+    ) -> Result<T, String> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         let state = Arc::new(super::RequestState(std::sync::atomic::AtomicU8::new(0)));
         let command = Command::Request(Box::new(build(reply_tx)?), Arc::clone(&state));
@@ -1786,11 +1645,6 @@ impl MarketService {
                 }
             }
         }
-    }
-
-    #[cfg(target_family = "wasm")]
-    fn pump_web_coordinator(&self) {
-        drop(step_web_coordinator(self.runtime.web_coordinator_id));
     }
 }
 

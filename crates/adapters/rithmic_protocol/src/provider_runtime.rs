@@ -23,8 +23,8 @@ use std::{
     num::{NonZeroU64, NonZeroUsize},
     rc::Rc,
     thread::{self, ThreadId},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use web_time::{Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 struct CredentialBytes(Vec<u8>);

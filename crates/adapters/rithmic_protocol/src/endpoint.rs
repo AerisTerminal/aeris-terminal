@@ -145,37 +145,26 @@ impl RithmicEndpoint {
     }
 
     pub(crate) fn validate(self) -> Result<Self, RithmicSessionError> {
-        #[cfg(target_family = "wasm")]
+        let uri = self
+            .url
+            .parse::<tungstenite::http::Uri>()
+            .map_err(|_| RithmicSessionError::InvalidEndpoint)?;
+        let expected_authority = format!("{}:{}", self.host, self.port);
+        if uri.scheme_str() != Some("wss")
+            || uri
+                .authority()
+                .map(tungstenite::http::uri::Authority::as_str)
+                != Some(expected_authority.as_str())
+            || uri.host() != Some(self.host)
+            || uri.port_u16() != Some(self.port)
+            || uri
+                .path_and_query()
+                .map(tungstenite::http::uri::PathAndQuery::as_str)
+                != Some("/")
         {
-            let expected = format!("wss://{}:{}/", self.host, self.port);
-            if self.url != expected {
-                return Err(RithmicSessionError::InvalidEndpoint);
-            }
-            Ok(self)
+            return Err(RithmicSessionError::InvalidEndpoint);
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let uri = self
-                .url
-                .parse::<tungstenite::http::Uri>()
-                .map_err(|_| RithmicSessionError::InvalidEndpoint)?;
-            let expected_authority = format!("{}:{}", self.host, self.port);
-            if uri.scheme_str() != Some("wss")
-                || uri
-                    .authority()
-                    .map(tungstenite::http::uri::Authority::as_str)
-                    != Some(expected_authority.as_str())
-                || uri.host() != Some(self.host)
-                || uri.port_u16() != Some(self.port)
-                || uri
-                    .path_and_query()
-                    .map(tungstenite::http::uri::PathAndQuery::as_str)
-                    != Some("/")
-            {
-                return Err(RithmicSessionError::InvalidEndpoint);
-            }
-            Ok(self)
-        }
+        Ok(self)
     }
 
     #[cfg(test)]

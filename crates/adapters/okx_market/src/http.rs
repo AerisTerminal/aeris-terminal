@@ -1,6 +1,7 @@
 //! OKX V5 public HTTPS client (instruments, tickers, candles).
 
 use std::{
+    io::Read,
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -10,7 +11,7 @@ use std::{
 
 use aeris_crypto_common::{CryptoError, CryptoResult};
 use aeris_market_data::BarPeriod;
-use aeris_platform_runtime::{CancellableHttpClient, HttpAgent, HttpClientError};
+use aeris_platform_runtime::CancellableHttpClient;
 
 use crate::{
     candles::{MAXIMUM_OKX_CANDLES, OkxCandlePage, decode_candle_page, okx_interval_for_period},
@@ -81,13 +82,13 @@ impl OkxHttpClient {
             ),
         };
         self.http.set_cancellation(stop);
-        let bytes = get_with_agent(self.http.http_agent(), &url, request.config)?;
+        let bytes = get_with_agent(self.http.agent(), &url, request.config)?;
         decode_candle_page(&bytes, request.kind, request.period)
     }
 }
 
 fn fetch_segment_volumes(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     kind: OkxMarketKind,
     config: OkxHttpConfig,
 ) -> std::collections::BTreeMap<String, u64> {
@@ -103,7 +104,7 @@ fn fetch_segment_volumes(
 }
 
 fn fetch_segment_instruments(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     kind: OkxMarketKind,
     config: OkxHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
@@ -122,8 +123,8 @@ fn fetch_segment_instruments(
 /// # Errors
 /// Returns an error only when both SWAP and SPOT catalog fetches fail.
 pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
-    static AGENT: OnceLock<HttpAgent> = OnceLock::new();
-    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_http_agent());
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    let agent = AGENT.get_or_init(|| CancellableHttpClient::default().into_agent());
 
     let (swap_tickers, swap_info, spot_tickers, spot_info) = std::thread::scope(|scope| {
         let swap_tickers_task =
@@ -172,23 +173,34 @@ pub fn fetch_catalog(config: OkxHttpConfig) -> CryptoResult<OkxCatalog> {
 }
 
 pub(crate) fn get_with_agent(
-    agent: &HttpAgent,
+    agent: &ureq::Agent,
     url: &str,
     config: OkxHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
-    agent
-        .get_bytes(url, config.timeout, config.maximum_bytes)
+    let mut response = agent
+        .get(url)
+        .config()
+        .timeout_global(Some(config.timeout))
+        .build()
+        .call()
         .map_err(|error| {
             CryptoError::Transport(match error {
-                HttpClientError::StatusCode(code) => {
-                    format!("okx HTTP request failed (HTTP {code})")
-                }
-                HttpClientError::Timeout => "okx HTTP request timed out".to_string(),
-                HttpClientError::Unreadable => "okx HTTP response is unreadable".to_string(),
-                HttpClientError::ResponseTooLarge => {
-                    "okx HTTP response exceeds the bound".to_string()
-                }
+                ureq::Error::StatusCode(code) => format!("okx HTTP request failed (HTTP {code})"),
+                ureq::Error::Timeout(_) => "okx HTTP request timed out".to_string(),
                 _ => "okx HTTP request failed".to_string(),
             })
-        })
+        })?;
+    let mut bytes = Vec::new();
+    response
+        .body_mut()
+        .as_reader()
+        .take(config.maximum_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| CryptoError::Transport("okx HTTP response is unreadable".to_string()))?;
+    if bytes.len() > config.maximum_bytes {
+        return Err(CryptoError::Transport(
+            "okx HTTP response exceeds the bound".to_string(),
+        ));
+    }
+    Ok(bytes)
 }

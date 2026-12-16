@@ -533,25 +533,40 @@ fn start_rithmic_runtime(
     let worker_wake = RithmicWorkerWake::default();
     let catalog_controls = RithmicControlSender::new(catalog_controls_tx, worker_wake.clone());
     let realtime_controls = RithmicControlSender::new(realtime_controls_tx, worker_wake.clone());
-    if let Some(reconnect_delay) = reconnect_delay
-        && let Err(error) = spawn_rithmic_worker(
-            &mut started,
-            handle,
-            RithmicWorkerInputs {
-                catalog_controls_rx,
-                catalog_events_tx,
-                realtime_controls_rx,
-                realtime_events_tx,
-                wake,
-                reconnect_delay,
-                login,
-                history_prewarm,
-                worker_wake,
-            },
-        )
-    {
-        started.cancel_and_join();
-        return Err(error);
+    if let Some(reconnect_delay) = reconnect_delay {
+        let worker_cancellation = Arc::clone(&started.cancellation);
+        let worker_lifecycle = Arc::clone(&started.lifecycle);
+        let worker_activity = handle.active_workers();
+        let provider = thread::Builder::new()
+            .name(crate::rithmic_realtime::WORKER_NAME.to_string())
+            .spawn(move || {
+                worker_wake.bind(thread::current());
+                let _activity = ActiveWorkerGuard::register(
+                    crate::rithmic_realtime::WORKER_NAME,
+                    worker_activity,
+                );
+                crate::rithmic_realtime::run(crate::rithmic_realtime::ProviderChannels {
+                    catalog_controls: &catalog_controls_rx,
+                    catalog_publications: &catalog_events_tx,
+                    realtime_controls: &realtime_controls_rx,
+                    realtime_publications: &realtime_events_tx,
+                    coordinator_wake: &wake,
+                    reconnect_delay,
+                    login: &login,
+                    history_prewarm: &history_prewarm,
+                });
+                if !worker_cancellation.load(Ordering::Acquire) {
+                    worker_lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
+                }
+            })
+            .map_err(|error| error.to_string());
+        match provider {
+            Ok(provider) => started.workers.push(provider),
+            Err(error) => {
+                started.cancel_and_join();
+                return Err(error);
+            }
+        }
     }
     Ok(ProviderRuntimeRecord {
         descriptor,
@@ -565,71 +580,6 @@ fn start_rithmic_runtime(
         catalog: catalog_channels(enabled, catalog_controls, catalog_events),
         workers: started.workers,
     })
-}
-
-struct RithmicWorkerInputs {
-    catalog_controls_rx: Receiver<RithmicCatalogControl>,
-    catalog_events_tx: CatalogPublisher<RithmicCatalogEvent>,
-    realtime_controls_rx: Receiver<RithmicRealtimeControl>,
-    realtime_events_tx: SyncSender<RithmicRealtimeEvent>,
-    wake: aeris_market_runtime::plugin::ProviderCoordinatorWake,
-    reconnect_delay: std::time::Duration,
-    login: RithmicLoginRevision,
-    history_prewarm: Arc<AtomicBool>,
-    worker_wake: RithmicWorkerWake,
-}
-
-#[cfg(target_family = "wasm")]
-fn spawn_rithmic_worker(
-    started: &mut aeris_market_runtime::plugin::StartedProviderRuntime,
-    _handle: &ProviderStartHandle<'_>,
-    inputs: RithmicWorkerInputs,
-) -> crate::ProviderOpResult {
-    let worker_cancellation = Arc::clone(&started.cancellation);
-    let catalog_controls_rx = inputs.catalog_controls_rx;
-    let realtime_controls_rx = inputs.realtime_controls_rx;
-    wasm_bindgen_futures::spawn_local(async move {
-        while !worker_cancellation.load(Ordering::Acquire) {
-            while catalog_controls_rx.try_recv().is_ok() {}
-            while realtime_controls_rx.try_recv().is_ok() {}
-            aeris_platform_runtime::sleep_ms(100).await;
-        }
-    });
-    Ok(())
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn spawn_rithmic_worker(
-    started: &mut aeris_market_runtime::plugin::StartedProviderRuntime,
-    handle: &ProviderStartHandle<'_>,
-    inputs: RithmicWorkerInputs,
-) -> crate::ProviderOpResult {
-    let worker_cancellation = Arc::clone(&started.cancellation);
-    let worker_lifecycle = Arc::clone(&started.lifecycle);
-    let worker_activity = handle.active_workers();
-    let provider = thread::Builder::new()
-        .name(crate::rithmic_realtime::WORKER_NAME.to_string())
-        .spawn(move || {
-            inputs.worker_wake.bind(thread::current());
-            let _activity =
-                ActiveWorkerGuard::register(crate::rithmic_realtime::WORKER_NAME, worker_activity);
-            crate::rithmic_realtime::run(crate::rithmic_realtime::ProviderChannels {
-                catalog_controls: &inputs.catalog_controls_rx,
-                catalog_publications: &inputs.catalog_events_tx,
-                realtime_controls: &inputs.realtime_controls_rx,
-                realtime_publications: &inputs.realtime_events_tx,
-                coordinator_wake: &inputs.wake,
-                reconnect_delay: inputs.reconnect_delay,
-                login: &inputs.login,
-                history_prewarm: &inputs.history_prewarm,
-            });
-            if !worker_cancellation.load(Ordering::Acquire) {
-                worker_lifecycle.mark_terminal_failure("Provider runtime stopped unexpectedly");
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    started.workers.push(provider);
-    Ok(())
 }
 
 fn catalog_channels(

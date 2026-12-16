@@ -594,16 +594,11 @@ impl<M: InputModeKind> InputBaseState<M> {
         ];
 
         let text_style = window.text_style();
-        let mut initial_font = text_style.font();
-        let theme_sans = crate::Theme::global(cx).tokens.typography.sans;
-        if initial_font.family.as_ref() == ".SystemUIFont" && !theme_sans.is_empty() {
-            initial_font.family = theme_sans;
-        }
 
         Self {
             focus_handle: focus_handle.clone(),
             text: "".into(),
-            display_map: DisplayMap::new(initial_font, window.rem_size(), None),
+            display_map: DisplayMap::new(text_style.font(), window.rem_size(), None),
             soft_wrap: true,
             wrapping_indent: WrappingIndent::default(),
             cursor_surrounding_lines: None,

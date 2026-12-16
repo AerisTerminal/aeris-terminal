@@ -8,11 +8,11 @@ aeris_account_runtime = 37
 aeris_binance_market_adapter = 5
 aeris_bybit_market_adapter = 4
 aeris_chart_integration = 22
-aeris_desktop = 238
+aeris_desktop = 240
 aeris_hyperliquid_market_adapter = 58
 aeris_market_data = 3
 aeris_market_providers = 34
-aeris_market_runtime = 165
+aeris_market_runtime = 167
 aeris_okx_market_adapter = 6
 aeris_platform_runtime = 17
 aeris_probes = 3
@@ -21,7 +21,7 @@ aeris_release_lifecycle = 95
 aeris_release_packager = 25
 aeris_rithmic_protocol_adapter = 68
 aeris_study_sdk = 11
-aeris_trading_runtime = 484
+aeris_trading_runtime = 488
 
 [let_underscore]
 aeris_account_runtime = 7

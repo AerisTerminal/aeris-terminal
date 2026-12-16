@@ -6,8 +6,7 @@ use super::super::{
     BarPeriod, BarSeriesKey, FormingBar, LIVE_BUFFER_CAPACITY, LIVE_HANDOFF_HISTORY_BARS,
     MarketBar, MarketTrade, ProviderGeneration, VecDeque, calendar, clock,
 };
-use std::sync::Arc;
-use web_time::Instant;
+use std::{sync::Arc, time::Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TradeHistoryMode {

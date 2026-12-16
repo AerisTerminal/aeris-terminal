@@ -11,8 +11,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
-use web_time::Instant;
+use std::time::{Duration, Instant};
 
 /// The provider's rate-limit window.
 const WINDOW: Duration = Duration::from_secs(60);
