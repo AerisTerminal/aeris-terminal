@@ -121,8 +121,8 @@ pub(crate) fn panel_border(theme: &AerisTheme, sides: PanelEdges) -> Div {
     panel_outline(theme, sides, sides)
 }
 
-/// Outline the full chart, rounding only the corners between panel gaps.
-pub(crate) fn chart_border(theme: &AerisTheme, edges: PanelEdges) -> Div {
+/// Outline every side, rounding only the corners between panel gaps.
+pub(crate) fn full_panel_border(theme: &AerisTheme, edges: PanelEdges) -> Div {
     panel_outline(theme, PanelEdges::INNER, edges)
 }
 

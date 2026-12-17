@@ -226,6 +226,7 @@ fn dock_region(slot: DockSlot, surface: gpui::Hsla) -> Div {
         DockSlotSizing::Fixed(width) => div().w(px(width)).flex_none(),
     };
     region
+        .relative()
         .h_full()
         .overflow_hidden()
         .bg(surface)
@@ -270,6 +271,7 @@ pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl I
         dock = dock.child(
             dock_region(slot, surface)
                 .child(contents.render(slot.panel))
+                .child(panel_border(theme, PanelEdges::INNER))
                 .children(panel_corners(theme, PanelEdges::INNER)),
         );
     }

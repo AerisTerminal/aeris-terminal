@@ -262,7 +262,7 @@ use native_ui::{
     switch::{Switch, SwitchRow},
     tab::{Tab, TabList},
     theme::{
-        PanelEdges, base_theme, chart_border, field_border, field_surface, gpui_color,
+        PanelEdges, base_theme, field_border, field_surface, full_panel_border, gpui_color,
         panel_border, panel_corners, platform_border_width, popover_surface,
         primary_overlay_surface,
     },

@@ -375,7 +375,7 @@ impl PaneGrid<'_> {
                 .panes
                 .get(workspace.active_pane)
                 .is_some_and(|active| active.id == pane_id);
-        let border = chart_border(theme, edges).when(focused, |border| {
+        let border = full_panel_border(theme, edges).when(focused, |border| {
             border.border_color(gpui_color(theme.colors.primary))
         });
         pane_frame(terminal, workspace_id, pane_id, theme)
@@ -653,6 +653,7 @@ fn workspace_center_column(
             .flex()
             .flex_col()
             .child(panel)
+            .child(full_panel_border(theme, edges))
             .children(panel_corners(theme, edges))
     });
     // The drawing toolbar overlays the chart grid and replay controls.
