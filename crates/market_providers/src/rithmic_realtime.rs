@@ -518,26 +518,20 @@ impl CatalogCommands {
     fn selection_request(
         &mut self,
         selection: &SelectProviderInstrument,
-        realtime_selection: bool,
     ) -> Result<RithmicInstrumentSelection, CatalogDispatchFailure> {
         let search = self
             .completed_search(selection.consumer_id, selection.search_generation)
             .ok_or(CatalogDispatchFailure::UnretainedSearch)?;
-        let subscription = catalog_selection_subscription(realtime_selection)
-            .ok_or(CatalogDispatchFailure::InvalidRequest)?;
         let wire = self.mint()?;
-        let constructor = if realtime_selection {
-            RithmicInstrumentSelection::try_new_reference_only
-        } else {
-            RithmicInstrumentSelection::try_new
-        };
-        constructor(
+        // Resolve terms only, even on a cold catalog ticker. Once admitted,
+        // the coordinator's demand owns the actual market-data subscription.
+        RithmicInstrumentSelection::try_new_reference_only(
             wire,
             search,
             selection.symbol.as_str(),
             selection.exchange.as_str(),
             selection.entitlement_id.as_str(),
-            subscription,
+            RithmicReadOnlySubscription::LEVEL_ONE,
         )
         .map_err(|_| CatalogDispatchFailure::InvalidRequest)
     }
@@ -1046,7 +1040,6 @@ fn drive_catalog_commands(
                 generation,
                 commands,
                 control,
-                false,
             ),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => return false,
@@ -1157,16 +1150,6 @@ fn poll_catalog_environment(
         .map_err(|_| ())
 }
 
-fn catalog_selection_subscription(realtime: bool) -> Option<RithmicReadOnlySubscription> {
-    use RithmicDataFamily::{OrderBook, Quotes, Trades};
-    let families: &[_] = if realtime {
-        &[Trades, Quotes, OrderBook]
-    } else {
-        &[Quotes]
-    };
-    RithmicReadOnlySubscription::try_new(families.iter().copied()).ok()
-}
-
 /// The adapter session catalog commands are sent on.
 trait CatalogSession {
     fn active_generation(&self) -> Option<SessionGeneration>;
@@ -1231,7 +1214,6 @@ fn dispatch_catalog_control(
     provider_generation: u64,
     commands: &mut CatalogCommands,
     control: RithmicCatalogControl,
-    realtime_selection: bool,
 ) {
     match control {
         RithmicCatalogControl::Search(search) => {
@@ -1258,8 +1240,7 @@ fn dispatch_catalog_control(
                 }
                 return;
             }
-            if let Err(failure) = send_selection(session, commands, &selection, realtime_selection)
-            {
+            if let Err(failure) = send_selection(session, commands, &selection) {
                 reject_undispatched(
                     publications,
                     provider_generation,
@@ -1434,12 +1415,11 @@ fn send_selection(
     session: &impl CatalogSession,
     commands: &mut CatalogCommands,
     selection: &SelectProviderInstrument,
-    realtime_selection: bool,
 ) -> Result<(), CatalogDispatchFailure> {
     let session_generation = session
         .active_generation()
         .ok_or(CatalogDispatchFailure::NoActiveSession)?;
-    let request = commands.selection_request(selection, realtime_selection)?;
+    let request = commands.selection_request(selection)?;
     let wire = request.generation();
     session
         .select_instrument(session_generation, request)
@@ -2250,7 +2230,6 @@ fn handle_live_catalog(
                 generation,
                 commands,
                 control,
-                true,
             ),
             Err(TryRecvError::Empty) => break,
             Err(TryRecvError::Disconnected) => {
@@ -3310,10 +3289,10 @@ mod tests {
         MAXIMUM_RITHMIC_SEARCH_RESULTS, RithmicCatalogControl, RithmicCatalogEvent,
         RithmicInstrumentSelection, RithmicProductListing, RithmicProviderCommandError,
         RithmicRealtimeControl, RithmicRealtimeEvent, RithmicSymbolSearch, SearchLane, SentSearch,
-        SessionGeneration, bounded_search_results, catalog_selection_subscription,
-        dispatch_catalog_control, dispatch_queued_searches, next_generation,
-        publish_catalog_callback, queue_depth_snapshot, reject_catalog_generation,
-        reject_pending_catalog, reject_undispatched, retire_pending_catalog_generation,
+        SessionGeneration, bounded_search_results, dispatch_catalog_control,
+        dispatch_queued_searches, next_generation, publish_catalog_callback, queue_depth_snapshot,
+        reject_catalog_generation, reject_pending_catalog, reject_undispatched,
+        retire_pending_catalog_generation,
     };
     use aeris_market_data::{
         BookSide, DepthSnapshot, EventMetadata, OrderLevelChange, OrderLevelEvent,
@@ -3732,7 +3711,6 @@ mod tests {
             7,
             commands,
             RithmicCatalogControl::Search(search),
-            false,
         );
     }
 
@@ -3877,20 +3855,6 @@ mod tests {
                 && instrument.selection_generation == 1
                 && instrument.provider_symbol == "MNQU6"
         ));
-    }
-
-    #[test]
-    fn live_catalog_selection_uses_full_realtime_subscription() {
-        let live = catalog_selection_subscription(true).expect("live subscription validates");
-        assert!(live.trades());
-        assert!(live.quotes());
-        assert!(live.order_book());
-
-        let catalog =
-            catalog_selection_subscription(false).expect("catalog-only subscription validates");
-        assert!(!catalog.trades());
-        assert!(catalog.quotes());
-        assert!(!catalog.order_book());
     }
 
     #[test]
@@ -4095,11 +4059,24 @@ mod tests {
 
         let selection = selection_control(41, 3, 1, "MNQZ6");
         let request = commands
-            .selection_request(&selection, false)
+            .selection_request(&selection)
             .expect("the consumer's retained search is still selectable");
         assert_eq!(request.search_generation(), own);
         let selection_wire = request.generation();
         assert!(selection_wire > other);
+        assert_eq!(
+            request,
+            RithmicInstrumentSelection::try_new_reference_only(
+                selection_wire,
+                own,
+                selection.symbol.as_str(),
+                selection.exchange.as_str(),
+                selection.entitlement_id.as_str(),
+                super::RithmicReadOnlySubscription::LEVEL_ONE,
+            )
+            .expect("reference-only catalog selection"),
+            "a retained catalog search must never subscribe before the chart owns demand",
+        );
         commands.selection_sent(selection_wire, &selection);
 
         let resolved = publish_catalog_callback(
@@ -4129,7 +4106,7 @@ mod tests {
         let mut commands = CatalogCommands::default();
         let never_searched = selection_control(41, 2, 1, "MNQZ6");
         let failure = commands
-            .selection_request(&never_searched, true)
+            .selection_request(&never_searched)
             .expect_err("no search was retained");
         assert_eq!(failure, CatalogDispatchFailure::UnretainedSearch);
 
@@ -4158,12 +4135,12 @@ mod tests {
             complete_search(&publications, &mut commands, wire, found(&[]));
         }
         assert_eq!(
-            commands.selection_request(&selection_control(41, 3, 1, "MNQZ6"), true),
+            commands.selection_request(&selection_control(41, 3, 1, "MNQZ6")),
             Err(CatalogDispatchFailure::UnretainedSearch)
         );
         assert!(
             commands
-                .selection_request(&selection_control(42, 4, 1, "ESZ6"), true)
+                .selection_request(&selection_control(42, 4, 1, "ESZ6"))
                 .is_ok(),
             "the oldest search inside the bound stays selectable"
         );
@@ -4181,7 +4158,7 @@ mod tests {
 
         assert!(published.try_recv().is_err(), "nothing was pending");
         assert_eq!(
-            commands.selection_request(&selection_control(41, 2, 1, "MNQZ6"), false),
+            commands.selection_request(&selection_control(41, 2, 1, "MNQZ6")),
             Err(CatalogDispatchFailure::UnretainedSearch)
         );
         let next = issue_search(&mut commands, &search_control(41, 2, "MNQ"));
@@ -4292,14 +4269,14 @@ mod tests {
                 ]
             );
             assert_eq!(
-                commands.selection_request(&selection_control(41, 100, generation, "MNQ"), false),
+                commands.selection_request(&selection_control(41, 100, generation, "MNQ")),
                 Err(CatalogDispatchFailure::UnretainedSearch),
                 "a product listing is never a selection source"
             );
         }
         assert!(
             commands
-                .selection_request(&selection_control(41, 101, 1, "MNQZ6"), false)
+                .selection_request(&selection_control(41, 101, 1, "MNQZ6"))
                 .is_ok(),
             "listings never evict a retained contract search"
         );
@@ -4483,7 +4460,6 @@ mod tests {
             7,
             &mut commands,
             RithmicCatalogControl::Select(selection_control(41, 9, 1, "MNQZ6")),
-            false,
         );
         assert_eq!(
             commands_of(&session.take()),
