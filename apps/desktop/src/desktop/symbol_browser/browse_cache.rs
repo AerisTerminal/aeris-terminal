@@ -20,14 +20,15 @@ fn now_seconds() -> u64 {
         .map_or(0, |elapsed| elapsed.as_secs())
 }
 
-const PUBLIC_CRYPTO: [&str; 6] = [
-    "binance",
-    "bybit",
-    "okx",
-    "coinbase",
-    "hyperliquid",
-    "crypto_agg",
-];
+fn public_listing(provider: &str) -> bool {
+    aeris_market_providers::published_provider_descriptors()
+        .iter()
+        .any(|descriptor| {
+            descriptor.id == provider
+                && descriptor.symbol_browser
+                && descriptor.connect == aeris_market_runtime::ConnectMethod::Public
+        })
+}
 
 fn valid_label(label: &str) -> bool {
     !label.is_empty() && label.len() <= 128 && !label.chars().any(char::is_control)
@@ -68,9 +69,7 @@ impl BrowseCache {
         let path = root.join("public-crypto-browse-v1.json");
         let mut snapshot = read_snapshot(&path).unwrap_or_default();
         let now = now_seconds();
-        snapshot.retain(|provider, listing| {
-            PUBLIC_CRYPTO.contains(&provider.as_str()) && listing.valid(now)
-        });
+        snapshot.retain(|provider, listing| public_listing(provider) && listing.valid(now));
         Self {
             path,
             snapshot,
@@ -116,7 +115,7 @@ impl BrowseCache {
     }
 
     fn remember(&mut self, provider: &str, instruments: &[ProviderInstrumentSummary]) -> bool {
-        if !PUBLIC_CRYPTO.contains(&provider) || instruments.len() > MAXIMUM_SYMBOL_RESULTS {
+        if !public_listing(provider) || instruments.len() > MAXIMUM_SYMBOL_RESULTS {
             return false;
         }
         let rows: Vec<_> = instruments
@@ -158,64 +157,79 @@ fn write_snapshot(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
 }
 
 #[cfg(test)]
-#[test]
-fn saved_public_browse_reopens_without_authorizing_a_stale_selection() {
-    use std::fs;
+mod tests {
+    use super::*;
 
-    use super::{InstrumentMenuAction, InstrumentMenuSelection, ProviderId, SymbolBrowser};
-    use aeris_desktop::chart_chrome::SymbolSearchScope;
+    const PUBLIC_CRYPTO: [&str; 6] = [
+        "binance",
+        "bybit",
+        "okx",
+        "coinbase",
+        "hyperliquid",
+        "crypto_agg",
+    ];
 
-    let nonce = getrandom::u64().expect("test nonce");
-    let root = std::env::temp_dir().join(format!("aeris-public-browse-test-{nonce}"));
-    fs::create_dir(&root).expect("test profile");
-    let instrument = |label: &str| ProviderInstrumentSummary {
-        display_symbol: label.to_string(),
-        symbol: label.to_string(),
-        ..ProviderInstrumentSummary::default()
-    };
-    let mut cache = BrowseCache::open(&root);
-    for provider in PUBLIC_CRYPTO {
-        assert!(cache.remember(provider, &[instrument("BTC"), instrument("DELISTED")]));
-    }
-    assert!(!cache.remember("rithmic", &[instrument("MUST-NOT-PERSIST")]));
-    write_snapshot(&cache.path, &cache.snapshot).expect("save listing");
-    drop(cache);
+    #[test]
+    fn saved_public_browse_reopens_without_authorizing_a_stale_selection() {
+        use std::fs;
 
-    let mut cache = BrowseCache::open(&root);
-    let mut browser = SymbolBrowser::new(SymbolSearchScope::All);
-    let requests = browser.begin_search("").expect("browse query");
-    let rows = browser.menu_entries(Some(&cache));
-    assert_eq!(rows.len(), 12, "no provider has replied yet");
-    assert!(
-        rows.iter()
-            .all(|row| row.action == InstrumentMenuAction::Inert)
-    );
-    let provider = ProviderId("crypto_agg");
-    let select = InstrumentMenuSelection::SearchResult { provider, index: 0 };
-    assert_eq!(browser.select(select), None);
-    let request = requests
-        .iter()
-        .find(|request| request.provider == provider)
-        .expect("aggregate browse request");
-    assert!(browser.apply_results(provider, request.request_id, vec![instrument("BTC")]));
-    let selected = browser.select(select).expect("live selection");
-    assert_eq!(selected.instrument.symbol, "BTC");
-    assert!(
-        !browser
-            .menu_entries(Some(&cache))
+        use super::super::{
+            InstrumentMenuAction, InstrumentMenuSelection, ProviderId, SymbolBrowser,
+        };
+        use aeris_desktop::chart_chrome::SymbolSearchScope;
+
+        let nonce = getrandom::u64().expect("test nonce");
+        let root = std::env::temp_dir().join(format!("aeris-public-browse-test-{nonce}"));
+        fs::create_dir(&root).expect("test profile");
+        let instrument = |label: &str| ProviderInstrumentSummary {
+            display_symbol: label.to_string(),
+            symbol: label.to_string(),
+            ..ProviderInstrumentSummary::default()
+        };
+        let mut cache = BrowseCache::open(&root);
+        for provider in PUBLIC_CRYPTO {
+            assert!(cache.remember(provider, &[instrument("BTC"), instrument("DELISTED")]));
+        }
+        assert!(!cache.remember("rithmic", &[instrument("MUST-NOT-PERSIST")]));
+        write_snapshot(&cache.path, &cache.snapshot).expect("save listing");
+        drop(cache);
+
+        let mut cache = BrowseCache::open(&root);
+        let mut browser = SymbolBrowser::new(SymbolSearchScope::All);
+        let requests = browser.begin_search("").expect("browse query");
+        let rows = browser.menu_entries(Some(&cache));
+        assert_eq!(rows.len(), 12, "no provider has replied yet");
+        assert!(
+            rows.iter()
+                .all(|row| row.action == InstrumentMenuAction::Inert)
+        );
+        let provider = ProviderId("crypto_agg");
+        let select = InstrumentMenuSelection::SearchResult { provider, index: 0 };
+        assert_eq!(browser.select(select), None);
+        let request = requests
             .iter()
-            .any(|row| row.provider == provider && row.label == "DELISTED")
-    );
-    browser.begin_search("DELISTED").expect("exact query");
-    assert_eq!(browser.menu_entries(Some(&cache)), Vec::new());
-    cache
-        .snapshot
-        .values_mut()
-        .for_each(|listing| listing.observed = 0);
-    write_snapshot(&cache.path, &cache.snapshot).expect("save listing");
-    let reopen_count = || BrowseCache::open(&root).rows(provider.id()).len();
-    assert_eq!(reopen_count(), 0);
-    fs::write(&cache.path, b"invalid-json").expect("invalid fixture");
-    assert_eq!(reopen_count(), 0);
-    fs::remove_dir_all(root).expect("remove test profile");
+            .find(|request| request.provider == provider)
+            .expect("aggregate browse request");
+        assert!(browser.apply_results(provider, request.request_id, vec![instrument("BTC")]));
+        let selected = browser.select(select).expect("live selection");
+        assert_eq!(selected.instrument.symbol, "BTC");
+        assert!(
+            !browser
+                .menu_entries(Some(&cache))
+                .iter()
+                .any(|row| row.provider == provider && row.label == "DELISTED")
+        );
+        browser.begin_search("DELISTED").expect("exact query");
+        assert_eq!(browser.menu_entries(Some(&cache)), Vec::new());
+        cache
+            .snapshot
+            .values_mut()
+            .for_each(|listing| listing.observed = 0);
+        write_snapshot(&cache.path, &cache.snapshot).expect("save listing");
+        let reopen_count = || BrowseCache::open(&root).rows(provider.id()).len();
+        assert_eq!(reopen_count(), 0);
+        fs::write(&cache.path, b"invalid-json").expect("invalid fixture");
+        assert_eq!(reopen_count(), 0);
+        fs::remove_dir_all(root).expect("remove test profile");
+    }
 }
