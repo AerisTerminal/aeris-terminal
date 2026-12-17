@@ -1084,6 +1084,21 @@ fn discovery_response_deadline_is_bounded_and_transient() {
         .expect("deadline Rithmic TLS scenario completed");
 }
 
+fn fixture_future_search(generation: NonZeroUsize) -> RithmicSymbolSearch {
+    RithmicSymbolSearch::try_new(
+        generation,
+        "ESM7",
+        SymbolSearchCollectionRequest {
+            exchange: Some("CME".into()),
+            product_code: None,
+            maximum_results: NonZeroUsize::MIN,
+        },
+        None,
+        SearchPattern::Equals,
+    )
+    .expect("fixture search validates")
+}
+
 #[test]
 fn cold_catalog_selection_does_not_wait_for_a_quote_subscription_ack() {
     let fixture = LocalTlsFixture::bind();
@@ -1097,22 +1112,8 @@ fn cold_catalog_selection_does_not_wait_for_a_quote_subscription_ack() {
         .expect("fixture ticker connects");
     wait_for_instruments(&events);
     let search_generation = NonZeroUsize::MIN;
-    let search = |generation| {
-        RithmicSymbolSearch::try_new(
-            generation,
-            "ESM7",
-            SymbolSearchCollectionRequest {
-                exchange: Some("CME".into()),
-                product_code: None,
-                maximum_results: NonZeroUsize::MIN,
-            },
-            None,
-            SearchPattern::Equals,
-        )
-        .expect("fixture search validates")
-    };
     events
-        .search_symbols(session, search(search_generation))
+        .search_symbols(session, fixture_future_search(search_generation))
         .expect("search sends");
     assert!(matches!(
         recv_catalog_fixture(&events),
@@ -1143,7 +1144,7 @@ fn cold_catalog_selection_does_not_wait_for_a_quote_subscription_ack() {
     ));
     let follow_up = selection_generation.checked_add(1).expect("next search");
     events
-        .search_symbols(session, search(follow_up))
+        .search_symbols(session, fixture_future_search(follow_up))
         .expect("the same ticker still accepts catalog searches");
     assert!(matches!(
         recv_catalog_fixture(&events),
@@ -1217,14 +1218,12 @@ fn serve_catalog_reference_without_quotes(
 fn serve_fixture_future_search(ticker: &mut ServerWebSocket, frame: &[u8]) -> Result<(), String> {
     let search = rti::RequestSearchSymbols::decode(frame).map_err(|error| error.to_string())?;
     assert_eq!(search.search_text.as_deref(), Some("ESM7"));
-    let symbol = Some("ESM7".to_string());
-    let exchange = Some("CME".to_string());
     for response in [
         rti::ResponseSearchSymbols {
             template_id: 110,
             rq_handler_rp_code: vec!["0".into()],
-            symbol: symbol.clone(),
-            exchange: exchange.clone(),
+            symbol: Some("ESM7".into()),
+            exchange: Some("CME".into()),
             instrument_type: Some("FUTURE".into()),
             ..Default::default()
         },

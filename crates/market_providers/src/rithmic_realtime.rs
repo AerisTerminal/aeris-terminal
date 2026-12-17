@@ -1046,11 +1046,11 @@ fn drive_catalog_commands(
         }
     }
     dispatch_queued_searches(session, channels.catalog_publications, generation, commands);
-    if let Some(ready_generation) = session.streaming_generation() {
-        if *history_prewarmed_session != Some(ready_generation) {
-            *history_prewarmed_session = Some(ready_generation);
-            channels.signal_history_prewarm();
-        }
+    if let Some(ready_generation) = session.streaming_generation()
+        && *history_prewarmed_session != Some(ready_generation)
+    {
+        *history_prewarmed_session = Some(ready_generation);
+        channels.signal_history_prewarm();
     }
     true
 }
@@ -4783,80 +4783,68 @@ mod tests {
         let (publications, published) = publications(4);
         let session = RecordingSession::on(1);
         let (catalog_sender, catalog_controls) = mpsc::sync_channel(2);
-        let (_realtime_sender, realtime_controls) = mpsc::sync_channel(1);
-        let (realtime_publications, _realtime_events) = mpsc::sync_channel(1);
-        let history_prewarm = std::sync::atomic::AtomicBool::new(false);
-        let login = super::RithmicLoginRevision::default();
-        let coordinator_wake = aeris_market_runtime::plugin::ProviderCoordinatorWake::for_tests();
-        let channels = super::ProviderChannels {
-            catalog_controls: &catalog_controls,
-            catalog_publications: &publications,
-            realtime_controls: &realtime_controls,
-            realtime_publications: &realtime_publications,
-            coordinator_wake: &coordinator_wake,
-            reconnect_delay: std::time::Duration::ZERO,
-            login: &login,
-            history_prewarm: &history_prewarm,
-        };
-        let mut commands = CatalogCommands::default();
-        let mut history_prewarmed_session = None;
-        let mut tick = || {
-            assert!(super::drive_catalog_commands(
-                &session,
-                channels,
-                7,
-                &mut commands,
-                None,
-                &mut history_prewarmed_session,
+        with_test_channels(|channels, _| {
+            let channels = super::ProviderChannels {
+                catalog_controls: &catalog_controls,
+                catalog_publications: &publications,
+                ..channels
+            };
+            let mut commands = CatalogCommands::default();
+            let mut history_prewarmed_session = None;
+            let mut tick = || {
+                assert!(super::drive_catalog_commands(
+                    &session,
+                    channels,
+                    7,
+                    &mut commands,
+                    None,
+                    &mut history_prewarmed_session,
+                ));
+            };
+
+            // Login is ready, but this ticker never answers RequestProductCodes.
+            tick();
+            let prewarm = channels.history_prewarm;
+            assert!(prewarm.load(std::sync::atomic::Ordering::Acquire));
+            let search = search_control(41, 1, "MNQZ6");
+            catalog_sender
+                .send(RithmicCatalogControl::Search(search))
+                .expect("queue dated search");
+            tick();
+            let wire = session.take();
+            assert_eq!(
+                commands_of(&wire),
+                [&symbols("MNQZ6")],
+                "an unanswered speculative listing must never occupy the foreground search lane",
+            );
+            session.respond(AdapterCatalogEvent::search_completed(
+                NonZeroU64::MIN,
+                wire[0].0,
+                found(&[("MNQZ6", "CME", "MNQ", Some("20261218"))]),
             ));
-        };
+            tick();
+            assert_eq!(
+                answer(published.try_recv().expect("dated search completed")),
+                (41, 1, vec!["MNQZ6@CME".to_string()]),
+            );
 
-        // Login is ready, but this ticker never answers RequestProductCodes.
-        tick();
-        assert!(history_prewarm.load(std::sync::atomic::Ordering::Acquire));
-        catalog_sender
-            .send(RithmicCatalogControl::Search(search_control(
-                41, 1, "MNQZ6",
-            )))
-            .expect("queue dated search");
-        tick();
-        let wire = session.take();
-        assert_eq!(
-            commands_of(&wire),
-            [&symbols("MNQZ6")],
-            "an unanswered speculative listing must never occupy the foreground search lane",
-        );
-        session.respond(AdapterCatalogEvent::search_completed(
-            NonZeroU64::MIN,
-            wire[0].0,
-            found(&[("MNQZ6", "CME", "MNQ", Some("20261218"))]),
-        ));
-        tick();
-        assert_eq!(
-            answer(published.try_recv().expect("dated search completed")),
-            (41, 1, vec!["MNQZ6@CME".to_string()]),
-        );
-
-        catalog_sender
-            .send(RithmicCatalogControl::Select(selection_control(
-                41, 2, 1, "MNQZ6",
-            )))
-            .expect("queue dated selection");
-        tick();
-        let wire = session.take();
-        assert_eq!(commands_of(&wire), [&SessionCommand::Selection]);
-        session.respond(installed(wire[0].0, "MNQZ6"));
-        tick();
-        assert!(matches!(
-            published.try_recv().expect("same ticker resolves selection"),
-            RithmicCatalogEvent::SelectionResolved {
-                consumer_id: 41,
-                command_generation: 2,
-                instrument,
-            } if instrument.provider_symbol == "MNQZ6"
-                && instrument.venue_id == "CME"
-                && instrument.session_generation == 7
-        ));
-        assert!(session.take().is_empty());
+            let selection = selection_control(41, 2, 1, "MNQZ6");
+            catalog_sender
+                .send(RithmicCatalogControl::Select(selection))
+                .expect("queue dated selection");
+            tick();
+            let wire = session.take();
+            assert_eq!(commands_of(&wire), [&SessionCommand::Selection]);
+            session.respond(installed(wire[0].0, "MNQZ6"));
+            tick();
+            assert!(matches!(
+                published.try_recv().expect("same ticker resolves selection"),
+                RithmicCatalogEvent::SelectionResolved { consumer_id: 41, command_generation: 2, instrument }
+                    if instrument.provider_symbol == "MNQZ6"
+                    && instrument.venue_id == "CME"
+                    && instrument.session_generation == 7
+            ));
+            assert_eq!(session.take(), Vec::new());
+        });
     }
 }
