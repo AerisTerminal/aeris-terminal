@@ -1427,6 +1427,50 @@ mod timeframe_input {
         (terminal, requests, cx)
     }
 
+    #[gpui::test]
+    fn portfolio_title_and_chevron_reopen_history_with_stable_tabs(cx: &mut TestAppContext) {
+        use bottom_panel::BottomPanelTab::{Positions, TradeHistory};
+
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, id: &'static str| {
+            let bounds = cx.debug_bounds(id).expect(id);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            cx.run_until_parked();
+        };
+        let shown = |cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                let panel = &terminal.read(cx).pages.bottom_panel;
+                panel.open.then_some(panel.tab)
+            })
+        };
+        assert_eq!(shown(cx), None);
+        let panel = |cx: &mut VisualTestContext| cx.debug_bounds("bottom_panel").expect("panel");
+        let collapsed = panel(cx);
+        assert_eq!(collapsed.size.height, px(32.0));
+        click(cx, "portfolio_toggle");
+        assert_eq!(shown(cx), Some(TradeHistory));
+        let expanded = panel(cx);
+        assert_eq!(expanded.size.height, px(280.0));
+        assert_eq!(expanded.bottom(), collapsed.bottom());
+        let positions = cx.debug_bounds("positions_tab").expect("positions");
+        assert_eq!(positions.size.height, px(24.0));
+        click(cx, "positions_tab");
+        assert_eq!(shown(cx), Some(Positions));
+        assert_eq!(cx.debug_bounds("positions_tab"), Some(positions));
+        click(cx, "trade_history_expand");
+        assert_eq!(shown(cx), None);
+        click(cx, "trade_history_expand");
+        assert_eq!(shown(cx), Some(TradeHistory));
+        assert_eq!(panel(cx), expanded);
+        click(cx, "trade_history_tab");
+        assert_eq!(shown(cx), Some(TradeHistory));
+        click(cx, "portfolio_toggle");
+        assert_eq!(shown(cx), None);
+    }
+
     fn editor_control_click(cx: &mut VisualTestContext, selector: &'static str) {
         let panel = cx
             .debug_bounds("study_editor_panel")

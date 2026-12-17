@@ -7,7 +7,6 @@
 //! closed-trade window is the live head. Older closed trades come from the owner's
 //! bounded historical pages, including its exact per-exit P&L.
 
-use super::side_panel_dock::SIDE_PANEL_HEADER_HEIGHT;
 use super::*;
 use aeris_localization::{tr, tr_count, trading};
 use gpui::{Stateful, UniformListScrollHandle, uniform_list};
@@ -22,10 +21,9 @@ const TRADE_HISTORY_MINIMUM_WORKSPACE_HEIGHT: f32 = 240.0;
 const TRADE_HISTORY_RESIZE_HANDLE_HEIGHT: f32 = 6.0;
 const ACCOUNT_STATS_GAP: f32 = 24.0;
 const ACCOUNT_STATS_DIVIDER_HEIGHT: f32 = 28.0;
-/// The tab strip is as tall as its tallest control, the trade-history report button, plus
-/// its vertical padding, so the Positions tab, which has no report button, keeps the same
-/// strip height and the table header never moves when the tab changes.
-const BOTTOM_PANEL_TAB_BAR_HEIGHT: f32 = ButtonSize::Sm.logical_height() + 8.0;
+const PORTFOLIO_HEADER_HEIGHT: f32 = 32.0;
+/// Keep the pill track and table in place when the report action appears.
+const BOTTOM_PANEL_TAB_BAR_HEIGHT: f32 = 36.0;
 /// The history paging row keeps the height of its load button while only a message shows.
 const HISTORY_PAGE_CONTROLS_HEIGHT: f32 = ButtonSize::Sm.logical_height();
 const TABLE_HEADER_HEIGHT: f32 = 30.0;
@@ -761,13 +759,18 @@ fn account_summaries(
 
 impl TerminalApp {
     fn toggle_bottom_panel(&mut self, cx: &mut Context<Self>) {
-        self.pages.bottom_panel.open = !self.pages.bottom_panel.open;
-        self.pages.bottom_panel.account_menu_open = false;
-        if self.pages.bottom_panel.open
-            && self.pages.bottom_panel.tab == BottomPanelTab::TradeHistory
-        {
-            self.pages.bottom_panel.history.reset_pages();
+        let panel = &mut self.pages.bottom_panel;
+        panel.open = !panel.open;
+        if panel.open {
+            panel.select_tab(BottomPanelTab::TradeHistory);
+            panel.history.reset_pages();
+            panel.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+            panel
+                .positions_scroll
+                .scroll_to_item(0, gpui::ScrollStrategy::Top);
             self.request_history_page(cx);
+        } else {
+            panel.account_menu_open = false;
         }
         cx.notify();
     }
@@ -904,18 +907,21 @@ pub(super) fn bottom_panel(
     let resize_terminal = terminal.clone();
     div()
         .id("bottom_panel")
+        .debug_selector(|| "bottom_panel".into())
         .relative()
         .flex_none()
         .w_full()
-        .when(open, |panel| panel.h(px(state.height)))
+        .when(open, |panel| {
+            panel.h(px(state.height)).max_h(gpui::relative(0.6))
+        })
         .flex()
         .flex_col()
         .bg(gpui_color(colors.surface_primary))
         .child(trade_history_header(terminal, state, attribution, theme))
         .when(open, |panel| {
             let panel = panel
-                .children(account_stats(state, theme))
-                .child(bottom_panel_tab_bar(terminal, state, theme));
+                .child(bottom_panel_tab_bar(terminal, state, theme))
+                .children(account_stats(state, theme));
             match state.tab {
                 BottomPanelTab::TradeHistory => panel
                     .child(trade_history_column_header(
@@ -969,7 +975,7 @@ fn trade_history_header(
     let colors = theme.colors;
     let open = state.open;
     div()
-        .h(px(SIDE_PANEL_HEADER_HEIGHT))
+        .h(px(PORTFOLIO_HEADER_HEIGHT))
         .flex_none()
         .w_full()
         .flex()
@@ -984,11 +990,16 @@ fn trade_history_header(
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
         .child(
-            div()
+            Button::new("portfolio_toggle", theme)
+                .debug_selector(|| "portfolio_toggle".into())
+                .variant(ButtonVariant::Ghost)
+                .button_size(ButtonSize::Sm)
                 .px_1()
-                .font_weight(platform_font_weight(TypographyRole::Emphasis))
-                .text_color(gpui_color(colors.text_primary))
-                .child(tr!(trading::PORTFOLIO_TITLE)),
+                .label(tr!(trading::PORTFOLIO_TITLE))
+                .on_click({
+                    let terminal = terminal.clone();
+                    move |_, _, cx| terminal.update(cx, TerminalApp::toggle_bottom_panel)
+                }),
         )
         .child(div().flex_1())
         .when_some(attribution, |header, attribution| {
@@ -1100,8 +1111,8 @@ fn bottom_panel_tab_bar(
     };
     bottom_panel_tab_bar_frame(theme)
         .child(bottom_panel_tabs(terminal, state, theme))
-        .child(div().flex_1())
         .child(count_label)
+        .child(div().flex_1())
         .when(state.tab == BottomPanelTab::TradeHistory, |bar| {
             bar.child(trading_report_button(terminal, state, theme))
         })
@@ -1147,35 +1158,35 @@ fn bottom_panel_tabs(
     state: &BottomPanelState,
     theme: &AerisTheme,
 ) -> TabList {
-    TabList::new("bottom_panel_tabs", tr!(trading::BOTTOM_PANEL), theme)
-        .compact()
-        .children(
-            [BottomPanelTab::Positions, BottomPanelTab::TradeHistory].map(|tab| {
-                let select_terminal = terminal.clone();
-                let (id, label, aria_label) = match tab {
-                    BottomPanelTab::TradeHistory => (
-                        "trade_history_tab",
-                        tr!(trading::TRADE_HISTORY_TAB),
-                        tr!(trading::SHOW_TRADE_HISTORY),
-                    ),
-                    BottomPanelTab::Positions => (
-                        "positions_tab",
-                        tr!(trading::POSITIONS_TAB),
-                        tr!(trading::SHOW_OPEN_POSITIONS),
-                    ),
-                };
-                Tab::new(id, theme)
-                    .compact()
-                    .selected(state.tab == tab)
-                    .aria_label(aria_label)
-                    .child(label)
-                    .on_click(move |_, _, cx| {
-                        select_terminal.update(cx, |terminal, terminal_cx| {
-                            terminal.select_bottom_panel_tab(tab, terminal_cx);
-                        });
-                    })
-            }),
-        )
+    TabList::track("bottom_panel_tabs", tr!(trading::BOTTOM_PANEL), theme).children(
+        [BottomPanelTab::Positions, BottomPanelTab::TradeHistory].map(|tab| {
+            let select_terminal = terminal.clone();
+            let (id, label, aria_label) = match tab {
+                BottomPanelTab::TradeHistory => (
+                    "trade_history_tab",
+                    tr!(trading::TRADE_HISTORY_TAB),
+                    tr!(trading::SHOW_TRADE_HISTORY),
+                ),
+                BottomPanelTab::Positions => (
+                    "positions_tab",
+                    tr!(trading::POSITIONS_TAB),
+                    tr!(trading::SHOW_OPEN_POSITIONS),
+                ),
+            };
+            Tab::new(id, theme)
+                .debug_selector(move || id.into())
+                .track()
+                .px_2()
+                .selected(state.tab == tab)
+                .aria_label(aria_label)
+                .child(label)
+                .on_click(move |_, _, cx| {
+                    select_terminal.update(cx, |terminal, terminal_cx| {
+                        terminal.select_bottom_panel_tab(tab, terminal_cx);
+                    });
+                })
+        }),
+    )
 }
 
 fn trade_history_expand_button(
@@ -1198,6 +1209,7 @@ fn trade_history_expand_button(
         "trade_history_expand",
         label,
         Button::new("trade_history_expand", theme)
+            .debug_selector(|| "trade_history_expand".into())
             .variant(ButtonVariant::Ghost)
             .button_size(ButtonSize::Sm)
             .icon(chevron)
