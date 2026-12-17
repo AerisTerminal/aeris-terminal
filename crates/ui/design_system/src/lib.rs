@@ -1023,7 +1023,7 @@ mod tests {
 
     #[test]
     fn css_manifest_contains_every_rust_color_token_and_mode_value() {
-        let css = include_str!("../platform.css");
+        let css = include_str!("../platform.css").replace("\r\n", "\n");
         for theme in [AerisTheme::light(), AerisTheme::dark()] {
             for token in theme.color_tokens() {
                 let declaration = format!(
