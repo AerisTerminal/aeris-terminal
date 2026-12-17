@@ -27,63 +27,42 @@ pub(super) fn quarantine(database: &Path) -> io::Result<PathBuf> {
 
 pub(super) fn quarantine_with_move(
     database: &Path,
-    mut move_path: impl FnMut(&Path, &Path) -> io::Result<()>,
+    move_path: impl FnOnce(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    let names = database_names(database)?;
-    let pending = pending_trading_quarantine(database);
+    require_database_file(database)?;
+    if is_pending(database)? {
+        return Err(io::Error::other(
+            "interrupted database quarantine must be recovered first",
+        ));
+    }
+    let directory = database
+        .parent()
+        .ok_or_else(|| io::Error::other("missing trading directory"))?;
+    if !path_type(directory)?.is_some_and(|kind| kind.is_dir()) {
+        return Err(io::Error::other(
+            "trading directory is not a plain directory",
+        ));
+    }
+    let name = database
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing database name"))?;
     let unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_nanos();
-    let archive = database.with_file_name(format!("trading.corrupt-{unix}"));
+    let archive = directory.with_file_name(format!("trading.corrupt-{unix}"));
 
-    // Move the primary first, restore it last. An interrupted operation must not leave
-    // a primary visible as healthy while the committed WAL is somewhere else.
-    require_database_file(database)?;
-    fs::create_dir(&pending)?;
-    if let Err(error) = move_into_archive(database, &pending, &archive, &names, &mut move_path) {
-        restore_pending(database, &pending, &mut move_path).map_err(|restore_error| {
-            io::Error::other(format!(
-                "quarantine failed: {error}; restore from {} failed: {restore_error}",
-                pending.display()
-            ))
-        })?;
-        return Err(error);
-    }
-    Ok(archive.join(&names[0]))
-}
-
-fn move_into_archive(
-    database: &Path,
-    pending: &Path,
-    archive: &Path,
-    names: &[OsString; 3],
-    move_path: &mut impl FnMut(&Path, &Path) -> io::Result<()>,
-) -> io::Result<()> {
-    for (index, name) in names.iter().enumerate() {
-        let source = database.with_file_name(name);
-        match path_type(&source)? {
-            Some(kind) if kind.is_file() => move_path(&source, &pending.join(name))?,
-            None if index != 0 => {}
-            _ => {
-                return Err(io::Error::other(format!(
-                    "{} is not a regular file",
-                    source.display()
-                )));
-            }
-        }
-    }
-    // The only commit point publishes the complete group under one archive name.
-    if let Err(error) = move_path(pending, archive) {
-        // A sync error can come back after rename. In that case the archive already
-        // contains the complete group; after a crash either namespace is recoverable.
-        if path_type(pending)?.is_none() && path_type(archive)?.is_some_and(|kind| kind.is_dir()) {
-            aeris_observability::diagnostic!("trading quarantine commit sync failed: {error}");
-        } else {
+    // Older launchers only know the live path. A single rename makes the whole
+    // directory either still live or already archived, even if this process dies.
+    if let Err(error) = move_path(directory, &archive) {
+        if path_type(directory)?.is_some()
+            || !path_type(&archive)?.is_some_and(|kind| kind.is_dir())
+        {
             return Err(error);
         }
+        aeris_observability::diagnostic!("trading quarantine directory sync failed: {error}");
     }
-    Ok(())
+    Ok(archive.join(name))
 }
 
 fn restore_pending(

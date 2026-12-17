@@ -136,15 +136,30 @@ impl From<String> for StoreError {
 }
 
 fn newest_backup(database_path: &Path) -> Option<PathBuf> {
-    let backups = database_path.parent()?.join("backups");
-    let mut candidates = fs::read_dir(backups)
-        .ok()?
+    let trading = database_path.parent()?;
+    let archived = trading
+        .parent()
+        .filter(|_| trading.file_name().is_some_and(|name| name == "trading"))
+        .and_then(|root| fs::read_dir(root).ok())
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_dir())
+                && entry.file_name().to_str().is_some_and(|name| {
+                    name.strip_prefix("trading.corrupt-")
+                        .is_some_and(|stamp| stamp.parse::<u128>().is_ok())
+                })
+        })
+        .map(|entry| entry.path());
+    std::iter::once(trading.to_path_buf())
+        .chain(archived)
+        .filter_map(|directory| fs::read_dir(directory.join("backups")).ok())
+        .flatten()
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| path.file_name().is_some_and(schema::is_migration_backup))
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|path| backup_unix(path).unwrap_or(0));
-    candidates.pop()
+        .max_by_key(|path| backup_unix(path).unwrap_or(0))
 }
 
 fn backup_unix(path: &Path) -> Option<u128> {
@@ -656,6 +671,26 @@ mod tests {
         ));
         fs::create_dir_all(&root).expect("fixture root");
         root.join("trading.sqlite3")
+    }
+
+    #[test]
+    fn newest_backup_remains_discoverable_after_whole_directory_quarantine() {
+        let root = temporary_database("archived-backups");
+        let root = root.parent().expect("fixture root");
+        let trading = root.join("trading");
+        let database = trading.join("trading.sqlite3");
+        let archived = root.join("trading.corrupt-100").join("backups");
+        fs::create_dir_all(&archived).expect("archive backups directory");
+        let newest = archived.join("trading-v35-90.sqlite3");
+        fs::write(&newest, b"archived backup").expect("archive backup");
+        assert_eq!(newest_backup(&database), Some(newest.clone()));
+
+        let backups = trading.join("backups");
+        fs::create_dir_all(&backups).expect("live backups directory");
+        let older = backups.join("trading-v34-80.sqlite3");
+        fs::write(older, b"older backup").expect("live backup");
+        assert_eq!(newest_backup(&database), Some(newest));
+        fs::remove_dir_all(root).expect("fixture cleanup");
     }
 
     #[test]

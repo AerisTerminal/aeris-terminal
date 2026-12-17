@@ -4656,6 +4656,9 @@ mod trading_corruption_tests {
     #[test]
     fn confirmed_quarantine_moves_database_and_sidecars_together() {
         let [database, wal, shm] = database_fixture("success");
+        let backups = database.parent().expect("trading folder").join("backups");
+        fs::create_dir(&backups).expect("backup directory");
+        fs::write(backups.join("trading-v35-1.sqlite3"), b"known-good backup").expect("backup");
         let archived = quarantine(&database).expect("quarantine succeeds");
         assert!([&database, &wal, &shm].iter().all(|path| !path.exists()));
         assert_database_files([
@@ -4663,21 +4666,26 @@ mod trading_corruption_tests {
             archived.with_extension("sqlite3-wal"),
             archived.with_extension("sqlite3-shm"),
         ]);
-        let directory = database.parent().expect("fixture parent");
-        assert_eq!(fs::read_dir(directory).expect("directory").count(), 1);
-        fs::remove_dir_all(directory).expect("fixture cleanup");
+        let archive = archived.parent().expect("archive folder");
+        assert_eq!(
+            fs::read(archive.join("backups/trading-v35-1.sqlite3")).expect("backup moved intact"),
+            b"known-good backup"
+        );
+        fs::remove_dir_all(archive.parent().expect("fixture parent")).expect("fixture cleanup");
     }
 
     fn database_fixture(label: &str) -> [PathBuf; 3] {
-        let directory = std::env::temp_dir().join(format!(
-            "aeris-quarantine-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("clock")
-                .as_nanos()
-        ));
-        fs::create_dir(&directory).expect("fixture directory");
+        let directory = std::env::temp_dir()
+            .join(format!(
+                "aeris-quarantine-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ))
+            .join("trading");
+        fs::create_dir_all(&directory).expect("fixture directory");
         let database = directory.join("trading.sqlite3");
         let wal = database.with_extension("sqlite3-wal");
         let shm = database.with_extension("sqlite3-shm");
@@ -4695,26 +4703,93 @@ mod trading_corruption_tests {
     }
 
     #[test]
-    fn failed_quarantine_restores_database_and_sidecars() {
+    fn failed_quarantine_leaves_the_live_directory_unchanged() {
         let [database, wal, shm] = database_fixture("failure");
-        let error = quarantine_with_move(&database, |source, destination| {
-            if source == shm {
-                return Err(std::io::Error::other("injected rename failure"));
-            }
-            move_to_vacant_path(source, destination)
+        let directory = database.parent().expect("trading folder").to_path_buf();
+        let error = quarantine_with_move(&database, |source, _| {
+            assert_eq!(source, directory);
+            Err(std::io::Error::other("injected rename failure"))
         })
-        .expect_err("mid-transaction move must fail");
+        .expect_err("failed directory move must leave all files live");
         assert!(
             error.to_string().contains("injected rename failure"),
             "{error}"
         );
-        let directory = database.parent().expect("fixture parent").to_path_buf();
         assert_database_files([database, wal, shm]);
         assert_eq!(
             fs::read_dir(&directory).expect("fixture remains").count(),
             3
         );
-        fs::remove_dir_all(directory).expect("fixture cleanup");
+        fs::remove_dir_all(directory.parent().expect("fixture parent")).expect("fixture cleanup");
+    }
+
+    #[test]
+    fn interruption_after_first_rename_leaves_the_entire_store_archived() {
+        let [database, wal, shm] = database_fixture("interrupted-commit");
+        let directory = database.parent().expect("trading folder");
+        let mut archive = None;
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            quarantine_with_move(&database, |source, destination| {
+                assert_eq!(
+                    source, directory,
+                    "no individual database file can move first"
+                );
+                assert!(database.is_file() && wal.is_file() && shm.is_file());
+                move_to_vacant_path(source, destination)?;
+                archive = Some(destination.to_path_buf());
+                panic!("simulated interruption immediately after directory rename");
+            })
+        }));
+        assert!(interrupted.is_err());
+        let archive = archive.expect("atomic archive took effect before interruption");
+        assert!(!database.exists());
+        assert_database_files(
+            [database, wal, shm]
+                .map(|path| archive.join(path.file_name().expect("database group file"))),
+        );
+        fs::remove_dir_all(archive.parent().expect("fixture parent")).expect("fixture cleanup");
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn quarantine_respects_native_open_handle_semantics() {
+        use std::io::Read as _;
+        let [database, wal, shm] = database_fixture("native-handle");
+        let directory = database.parent().expect("trading folder");
+        let root = directory.parent().expect("fixture parent");
+        let mut database_handle = fs::File::open(&database).expect("live database handle");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // Own a real directory handle without FILE_SHARE_DELETE.
+            let locked = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(3)
+                .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS
+                .open(directory)
+                .expect("live trading directory handle");
+            assert!(quarantine(&database).is_err());
+            assert_database_files([database.clone(), wal.clone(), shm.clone()]);
+            drop(locked);
+        }
+        #[cfg(target_os = "macos")]
+        database_handle
+            .try_lock_shared()
+            .expect("advisory database lock");
+
+        let archived = quarantine(&database).expect("whole group archives");
+        let mut original = Vec::new();
+        database_handle
+            .read_to_end(&mut original)
+            .expect("existing handle keeps its bytes");
+        assert_eq!(original, b"database");
+        drop(database_handle);
+        assert_database_files([
+            archived.clone(),
+            archived.with_extension("sqlite3-wal"),
+            archived.with_extension("sqlite3-shm"),
+        ]);
+        fs::remove_dir_all(root).expect("fixture cleanup");
     }
 
     #[test]
@@ -4744,7 +4819,7 @@ mod trading_corruption_tests {
         assert!(!pending.exists());
         let directory = database.parent().expect("fixture parent").to_path_buf();
         assert_database_files([database, wal, shm]);
-        fs::remove_dir_all(directory).expect("fixture cleanup");
+        fs::remove_dir_all(directory.parent().expect("fixture parent")).expect("fixture cleanup");
     }
 }
 
