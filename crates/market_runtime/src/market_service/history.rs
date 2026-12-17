@@ -1529,16 +1529,9 @@ impl Coordinator<'_> {
         };
         self.pending.remove(series);
         self.series_live_if_ready(series);
-        if range.is_none() && replacing_existing {
-            diagnostic!(
-                "Aeris market series recovery finished for {} generation={}",
-                series.instrument_id,
-                generation.0.get()
-            );
-        }
         self.execute_studies_after_history_install(series, repaired_timestamp_span);
-        if seeds_live {
-            self.publish_seeded_handoff(series);
+        if (!seeds_live || self.publish_seeded_handoff(series)) && range.is_none() {
+            self.report_rithmic_recovery(ticket);
         }
         if let Some(coverage) = self.history.coverage_mut(series, ticket.provider) {
             coverage.confirmed_empty = None;
@@ -1554,6 +1547,21 @@ impl Coordinator<'_> {
             let _ = self.request_viewport_history(consumer_id, consumer_generation, viewport);
         }
         self.dispatch_deferred_history(ticket, generation);
+    }
+
+    fn report_rithmic_recovery(&mut self, ticket: &HistoryTicket) {
+        if self.history.is_detached(&ticket.series, ticket.provider) {
+            return;
+        }
+        let Some(started) = self
+            .series
+            .get_mut(&ticket.series)
+            .and_then(|live| live.rithmic_recovery_started.take())
+        else {
+            return;
+        };
+        let elapsed = self.clock.monotonic().saturating_duration_since(started);
+        aeris_observability::report_local_rithmic_recovery(elapsed);
     }
 
     fn install_forming_only_history(

@@ -273,6 +273,8 @@ pub(super) struct SeriesLifecycle {
     pub(super) state: SeriesState,
     pub(super) epoch: Option<Epoch<ProviderTag>>,
     pub(super) stale_inputs: u64,
+    /// Local-only stopwatch for recovery of this demanded Rithmic series.
+    pub(super) rithmic_recovery_started: Option<Instant>,
     /// Stall recoveries since the last provider candle; the watchdog waits
     /// longer after each. A trade-built series counts its own on the trade model.
     pub(super) quiet_stall_recoveries: u32,
@@ -392,7 +394,20 @@ impl SeriesLifecycle {
             last_progress: self.clock.monotonic(),
             observed_live: false,
         };
+        self.rithmic_recovery_started = None;
         Ok(())
+    }
+
+    pub(super) fn start_rithmic_recovery(&mut self) {
+        if self.series.provider_id == "rithmic"
+            && self.history_ready()
+            && self
+                .trade_model()
+                .is_some_and(|model| !model.is_live_only())
+        {
+            self.rithmic_recovery_started
+                .get_or_insert_with(|| self.clock.monotonic());
+        }
     }
 
     pub(super) fn recover_trade(&mut self, reason: RecoveryReason) {
@@ -401,6 +416,7 @@ impl SeriesLifecycle {
         } else {
             reason
         };
+        self.start_rithmic_recovery();
         let Some(trade) = self.trade_model_mut() else {
             return;
         };
@@ -416,6 +432,7 @@ impl SeriesLifecycle {
     }
 
     pub(super) fn reset_trade(&mut self, generation: ProviderGeneration) {
+        self.start_rithmic_recovery();
         if let Some(trade) = self.trade_model_mut() {
             trade.reset(generation);
             self.generation = generation;
@@ -522,6 +539,7 @@ impl SeriesLifecycle {
             state: SeriesState::Requested { provider: None },
             epoch: None,
             stale_inputs: 0,
+            rithmic_recovery_started: None,
             quiet_stall_recoveries: 0,
         }
     }

@@ -6445,6 +6445,67 @@ mod tests {
     }
 
     #[test]
+    fn rithmic_recovery_marker_waits_for_the_current_covering_history_and_tail() {
+        use super::super::clock::Clock;
+
+        let (mut coordinator, history_rx, clock, series) = quiet_rithmic_trade_series();
+        clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));
+        let started = clock.monotonic();
+        coordinator.recover_stalled_live_series();
+        let request = history_rx.try_recv().expect("covering history requested");
+        let mut bars = minute_bars(3, 2);
+        let forming = bars.pop().expect("forming tail");
+        let recovered = HistorySnapshot {
+            price_scale: 2,
+            quantity_scale: 0,
+            bars,
+            forming: Some(FormingBar {
+                bar: forming,
+                trades: None,
+            }),
+            handoff_boundary_unix_nanos: Some(forming.exchange_timestamp_unix_nanos),
+            backwards_exhausted: false,
+        };
+        let mut stale = request.ticket.clone();
+        stale.seq += 1;
+        coordinator.history_completed(
+            &stale,
+            request.provider_generation,
+            None,
+            Ok(recovered.clone()),
+        );
+        assert_eq!(
+            coordinator
+                .series
+                .trade_lifecycle(&series)
+                .expect("tracking")
+                .rithmic_recovery_started,
+            Some(started),
+        );
+        clock.advance(Duration::from_secs(2));
+        coordinator.history_completed(
+            &request.ticket,
+            request.provider_generation,
+            None,
+            Ok(recovered),
+        );
+        let canonical = coordinator
+            .engine
+            .series_snapshot(&series)
+            .expect("canonical history");
+        assert!(canonical.forming);
+        assert_eq!(canonical.bars.last(), Some(&forming));
+        assert_eq!(
+            coordinator
+                .series
+                .trade_lifecycle(&series)
+                .expect("tracking")
+                .rithmic_recovery_started,
+            None,
+        );
+    }
+
+    #[test]
     fn watchdog_rithmic_cme_trade_series_recovers_without_recent_trades() {
         let (mut coordinator, history_rx, clock, selected) = quiet_rithmic_trade_series();
         clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));

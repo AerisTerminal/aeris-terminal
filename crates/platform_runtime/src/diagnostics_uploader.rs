@@ -540,7 +540,8 @@ mod tests {
         let log_path = dir.join("aeris.log");
         fs::write(
             &log_path,
-            "2026-12-06T16:00:00Z [aeris-agg] path C:\\Users\\devraj\\AppData\\aeris.log\n",
+            "2026-12-06T16:00:00Z [aeris-agg] path C:\\Users\\devraj\\AppData\\aeris.log\n\
+             2026-12-06T16:00:01Z [aeris-agg] feed_recovery_succeeded provider=rithmic duration_ms=3820\n",
         )
         .expect("write log");
         fs::write(
@@ -598,6 +599,10 @@ mod tests {
 
         let payloads = received.lock().expect("received payloads mutex locks");
         assert_eq!(payloads.len(), 2);
+        for payload in payloads.iter() {
+            assert!(!payload.contains("feed_recovery_succeeded"));
+            assert!(!payload.contains("3820"));
+        }
         let crash_json: serde_json::Value = serde_json::from_str(&payloads[0]).expect("crash json");
         assert_eq!(crash_json["kind"], "crash");
         assert_eq!(crash_json["timestamp_unix_ms"], 1_700_000_000_123_u64);
