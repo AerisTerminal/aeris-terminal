@@ -618,7 +618,7 @@ impl TerminalApp {
         );
         let (title_bar, frameless_reveal_zone) =
             self.rendered_title_bars(terminal, window, placement, Instant::now(), cx);
-        self.page_root(self.theme.colors.page_background)
+        self.page_root(self.theme.colors.surface_primary)
             .children(title_bar)
             .child(start_page)
             .children(fullscreen_hint_layer(
