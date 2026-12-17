@@ -12,8 +12,8 @@ pub use super::descriptors::ProviderDescriptor as PublishedProviderDescriptor;
 pub use super::lifecycle::RecoveryReason;
 pub use super::provider_auth::ProviderAuthAdapter;
 pub use super::provider_event::{
-    ProviderCandleSymbol, ProviderDisconnect, ProviderEvent, ProviderEventKind, ProviderFault,
-    ProviderFaultKind, ProviderTradeBatch, WireProviderEvent,
+    ProviderCandleRepair, ProviderCandleSymbol, ProviderDisconnect, ProviderEvent,
+    ProviderEventKind, ProviderFault, ProviderFaultKind, ProviderTradeBatch, WireProviderEvent,
 };
 pub use super::provider_session::{
     ProviderEventSink, ProviderSession, ProviderSessionError, try_control,

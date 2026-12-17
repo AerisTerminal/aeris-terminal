@@ -27,13 +27,13 @@ use aeris_market_runtime::{
     SearchProviderInstruments, SelectProviderInstrument,
     plugin::{
         ActiveWorkerGuard, COMMAND_CAPACITY, CatalogPublisher, HistoryRequest, HistorySnapshot,
-        HistorySource, ProviderCandleSymbol, ProviderCatalogChannelImpl, ProviderCatalogChannels,
-        ProviderCatalogCommand, ProviderCatalogEvent, ProviderCoordinatorWake, ProviderDemand,
-        ProviderDescriptor, ProviderDisconnect, ProviderEvent, ProviderEventKind,
-        ProviderEventSink, ProviderFault, ProviderFaultKind, ProviderRealtimeChannels,
-        ProviderRuntimeRecord, ProviderRuntimeSpec, ProviderSession, ProviderSessionError,
-        ProviderStartHandle, ProviderTradeBatch, REALTIME_CAPACITY, WireProviderEvent,
-        history_instrument_from_install, try_control, try_send_catalog_control,
+        HistorySource, ProviderCandleRepair, ProviderCandleSymbol, ProviderCatalogChannelImpl,
+        ProviderCatalogChannels, ProviderCatalogCommand, ProviderCatalogEvent,
+        ProviderCoordinatorWake, ProviderDemand, ProviderDescriptor, ProviderDisconnect,
+        ProviderEvent, ProviderEventKind, ProviderEventSink, ProviderFault, ProviderFaultKind,
+        ProviderRealtimeChannels, ProviderRuntimeRecord, ProviderRuntimeSpec, ProviderSession,
+        ProviderSessionError, ProviderStartHandle, ProviderTradeBatch, REALTIME_CAPACITY,
+        WireProviderEvent, history_instrument_from_install, try_control, try_send_catalog_control,
     },
 };
 
@@ -163,6 +163,7 @@ pub(crate) enum CryptoRealtimeEvent {
     Connecting(u64),
     Connected(u64),
     Candle(u64, String, String, MarketBar),
+    CandleRepair(u64, ProviderCandleRepair),
     Trades(u64, Vec<MarketTrade>),
     Quote(u64, TopOfBookQuote),
     Depth(u64, DepthSnapshot),
@@ -177,6 +178,7 @@ impl CryptoRealtimeEvent {
             Self::Connecting(generation)
             | Self::Connected(generation)
             | Self::Candle(generation, ..)
+            | Self::CandleRepair(generation, ..)
             | Self::Trades(generation, _)
             | Self::Quote(generation, _)
             | Self::Depth(generation, _)
@@ -189,7 +191,10 @@ impl CryptoRealtimeEvent {
     /// Trades and candles are increments of a sequence: losing one leaves a hole that no later
     /// event covers. Quotes, depth images and heartbeats are latest values the next one replaces.
     const fn is_sequenced(&self) -> bool {
-        matches!(self, Self::Candle(..) | Self::Trades(..))
+        matches!(
+            self,
+            Self::Candle(..) | Self::CandleRepair(..) | Self::Trades(..)
+        )
     }
 }
 
@@ -304,6 +309,7 @@ pub(crate) fn into_wire_provider_event(
         CryptoRealtimeEvent::Connecting(g)
         | CryptoRealtimeEvent::Connected(g)
         | CryptoRealtimeEvent::Candle(g, ..)
+        | CryptoRealtimeEvent::CandleRepair(g, ..)
         | CryptoRealtimeEvent::Trades(g, _)
         | CryptoRealtimeEvent::Quote(g, _)
         | CryptoRealtimeEvent::Depth(g, _)
@@ -328,6 +334,7 @@ pub(crate) fn into_wire_provider_event(
             symbol: ProviderCandleSymbol { coin, interval },
             bar,
         },
+        CryptoRealtimeEvent::CandleRepair(_, repair) => ProviderEventKind::CandleRepair(repair),
         CryptoRealtimeEvent::Trades(_, trades) => {
             ProviderEventKind::Trades(ProviderTradeBatch::Many(trades))
         }
@@ -1336,6 +1343,15 @@ impl<'a> CryptoCandleBatcher<'a> {
 
     pub(crate) fn clear(&mut self) {
         self.pending.clear();
+    }
+
+    pub(crate) fn retain_demand(&mut self, demand: &CryptoDemand) {
+        self.pending.retain(|(symbol, interval, _)| {
+            demand
+                .candles
+                .iter()
+                .any(|c| c.instrument.provider_symbol == *symbol && c.interval == *interval)
+        });
     }
 
     pub(crate) fn push(&mut self, candle: (String, String, MarketBar)) {

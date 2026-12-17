@@ -1067,12 +1067,9 @@ impl Coordinator<'_> {
         }
         self.recording
             .offer(event.provider, &event.kind, &self.catalog);
-        let ProviderEvent {
-            provider,
-            wire_generation: generation,
-            kind,
-            ..
-        } = event;
+        let provider = event.provider;
+        let generation = event.wire_generation;
+        let kind = event.kind;
         let Some(descriptor) = self.providers.descriptor(provider) else {
             return;
         };
@@ -1119,6 +1116,9 @@ impl Coordinator<'_> {
             }
             ProviderEventKind::Candle { symbol, bar } => {
                 self.accept_provider_candle(provider, generation, &symbol, bar, descriptor);
+            }
+            ProviderEventKind::CandleRepair(repair) => {
+                self.repair_candle(provider, generation, &repair);
             }
         }
         if let Some(state) = feed_state {
@@ -1388,6 +1388,78 @@ impl Coordinator<'_> {
                 FailureStage::Aggregation,
                 descriptor.capabilities.candle_correction_detail,
             );
+        }
+    }
+
+    fn repair_candle(
+        &mut self,
+        provider: &str,
+        generation: u64,
+        repair: &super::provider_event::ProviderCandleRepair,
+    ) {
+        let Ok(generation) = id(generation).map(ProviderGeneration) else {
+            return;
+        };
+        let open = repair.before.exchange_timestamp_unix_nanos;
+        if open != repair.after.exchange_timestamp_unix_nanos {
+            return;
+        }
+        let candidates = self
+            .series
+            .candle_iter()
+            .filter_map(|(series, live)| {
+                if series.provider_id != provider
+                    || live.generation != generation
+                    || !live.history_ready()
+                    || !live.matches_candle_symbol(&repair.symbol)
+                {
+                    return None;
+                }
+                let index = live
+                    .bars
+                    .iter()
+                    .position(|previous| previous.exchange_timestamp_unix_nanos == open)?;
+                let previous = live.bars[index];
+                let bar = MarketBar {
+                    source_sequence: previous.source_sequence,
+                    ..repair.after
+                };
+                let expected = MarketBar {
+                    source_sequence: previous.source_sequence,
+                    ..repair.before
+                };
+                let image = self.engine.series_segments(series)?;
+                let canonical = image
+                    .get(image.partition_point(|bar| bar.exchange_timestamp_unix_nanos < open));
+                (bar != previous && expected == previous && canonical == Some(previous)).then(
+                    || {
+                        (
+                            series.clone(),
+                            index,
+                            live.price_scale,
+                            live.quantity_scale,
+                            bar,
+                        )
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        for (series, index, price_scale, quantity_scale, bar) in candidates {
+            if let Ok(publications) = self.engine.replace_realtime_completed_bar(
+                generation,
+                &series,
+                price_scale,
+                quantity_scale,
+                bar,
+            ) {
+                if let Some(live) = self.series.candle_mut(&series) {
+                    live.bars[index] = bar;
+                }
+                for publication in &publications {
+                    self.publish_current_snapshot(publication);
+                }
+                self.publish_live_study_change(&series, open);
+            }
         }
     }
 

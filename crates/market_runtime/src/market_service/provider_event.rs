@@ -194,6 +194,8 @@ pub enum ProviderEventKind {
         symbol: ProviderCandleSymbol,
         bar: MarketBar,
     },
+    /// A provider's deduplicated backfill corrected a previously published closed candle.
+    CandleRepair(ProviderCandleRepair),
 }
 
 impl ProviderEventKind {
@@ -224,6 +226,13 @@ impl ProviderEventKind {
 pub struct ProviderCandleSymbol {
     pub coin: String,
     pub interval: String,
+}
+
+/// Corrects a closed candle only if the provider's original value is still current.
+pub struct ProviderCandleRepair {
+    pub symbol: ProviderCandleSymbol,
+    pub before: MarketBar,
+    pub after: MarketBar,
 }
 
 impl ProviderCandleSymbol {

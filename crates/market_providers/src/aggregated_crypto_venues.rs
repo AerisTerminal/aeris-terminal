@@ -181,7 +181,7 @@ impl VenueLane {
 }
 
 /// Compact deduplication key shared by live WebSocket prints and REST backfill trades.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum TradeDedupKey {
     Numeric(VenueKind, AggSymbolId, u64),
     Text(VenueKind, AggSymbolId, String),

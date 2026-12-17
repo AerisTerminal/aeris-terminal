@@ -100,7 +100,8 @@ impl RecordingTap {
             | ProviderEventKind::Recovering { .. }
             | ProviderEventKind::Failed(_)
             | ProviderEventKind::Disconnected(_)
-            | ProviderEventKind::Candle { .. } => {}
+            | ProviderEventKind::Candle { .. }
+            | ProviderEventKind::CandleRepair(_) => {}
         }
     }
 

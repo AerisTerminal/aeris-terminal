@@ -5050,6 +5050,71 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn candle_repair_rejects_stale_series_or_baseline_and_keeps_forming_tail() {
+        use super::super::provider_event::{
+            ProviderCandleRepair, ProviderCandleSymbol, ProviderEventKind,
+        };
+        let (mut coordinator, history, consumer, series) = connecting_hyperliquid_chart();
+        coordinator.handle_provider_event(crate::hyperliquid_realtime::into_wire_provider_event(
+            HyperliquidRealtimeEvent::Connected(1),
+        ));
+        complete_hyperliquid_history_with_forming(&mut coordinator, &history);
+        drop(drain_series_publications(&mut coordinator, consumer));
+        let original = coordinator
+            .engine
+            .series_snapshot(&series)
+            .expect("covering chart");
+        let before = original.bars[1];
+        let after = MarketBar {
+            high: 107,
+            close: 105,
+            volume: 4,
+            ..before
+        };
+        let event = |generation, interval: &str, before| super::super::WireProviderEvent {
+            provider: "hyperliquid",
+            generation,
+            kind: ProviderEventKind::CandleRepair(ProviderCandleRepair {
+                symbol: ProviderCandleSymbol {
+                    coin: "BTC".into(),
+                    interval: interval.into(),
+                },
+                before,
+                after,
+            }),
+        };
+        for stale in [
+            event(0, "1m", before),
+            event(1, "5m", before),
+            event(
+                1,
+                "1m",
+                MarketBar {
+                    volume: 9,
+                    ..before
+                },
+            ),
+        ] {
+            coordinator.handle_provider_event(stale);
+        }
+        assert!(drain_series_publications(&mut coordinator, consumer).is_empty());
+        coordinator.handle_provider_event(event(1, "1m", before));
+        let fixed = coordinator
+            .engine
+            .series_snapshot(&series)
+            .expect("repaired chart");
+        assert_eq!(fixed.bars[1], after);
+        assert_eq!(fixed.bars.last(), original.bars.last());
+        assert!(fixed.forming);
+        assert_eq!(
+            drain_series_publications(&mut coordinator, consumer).len(),
+            1
+        );
+        coordinator.handle_provider_event(event(1, "1m", before));
+        assert!(drain_series_publications(&mut coordinator, consumer).is_empty());
+    }
+
     /// The chart opens on a covering snapshot of the closed minutes followed,
     /// in the same publication, by the provider's forming minute.
     fn assert_opens_with_forming_bar(events: &[MarketRuntimeEvent], close: i64) {
