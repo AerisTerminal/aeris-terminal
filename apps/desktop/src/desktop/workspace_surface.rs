@@ -2705,18 +2705,7 @@ impl WorkspaceSurface {
                 sequence,
                 browser_generation,
                 result,
-            } => match result {
-                Ok((instrument, interval)) => {
-                    self.apply_catalog_switch(
-                        sequence,
-                        browser_generation,
-                        instrument,
-                        interval,
-                        cx,
-                    );
-                }
-                Err(error) => self.reject_catalog_switch(sequence, browser_generation, &error, cx),
-            },
+            } => self.apply_catalog_switch(sequence, browser_generation, result, cx),
             LocalCommandOutcome::DefaultSwitch { sequence, result } => {
                 self.apply_default_switch(sequence, result.ok(), cx);
             }
@@ -4304,10 +4293,16 @@ impl WorkspaceSurface {
         &mut self,
         sequence: u64,
         browser_generation: u64,
-        instrument: InstallProviderInstrument,
-        interval: ChartInterval,
+        result: Result<(InstallProviderInstrument, ChartInterval), SelectionError>,
         cx: &mut Context<Self>,
     ) {
+        let (instrument, interval) = match result {
+            Ok(selection) => selection,
+            Err(error) => {
+                self.reject_catalog_switch(sequence, browser_generation, &error, cx);
+                return;
+            }
+        };
         if !self.chart_pane_controller.is_pending(sequence)
             || !self.confirm_catalog_selection(browser_generation)
         {

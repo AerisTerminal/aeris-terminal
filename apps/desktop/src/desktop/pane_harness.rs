@@ -5505,61 +5505,7 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
             .expect("original chart")
             .entity_id()
     });
-    let commands = harness.commands.as_ref().expect("command receiver");
-    let searches = || {
-        std::iter::from_fn(|| commands.try_recv().ok())
-            .filter_map(|command| match command {
-                MarketWorkerCommand::ProviderSearch(request) => Some(Ok(request)),
-                MarketWorkerCommand::SelectCatalog(request) => Some(Err(request)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let query = |cx: &mut VisualTestContext| symbol_query(&harness, cx);
-    cx.update(|window, cx| {
-        harness.pane.update(cx, |pane, cx| {
-            pane.choose_symbol_scope(SymbolSearchScope::Provider("rithmic"), window, cx);
-        });
-    });
-    let listing = searches();
-    assert_eq!(listing.len(), 1, "provider switch sends one listing search");
-    let listing = listing[0].as_ref().expect("a listing search");
-    assert_eq!(listing.provider, "rithmic");
-    assert_eq!(listing.query, "", "an empty query lists products");
-    assert_eq!(query(cx).as_deref(), Some(""));
-    choose_front_month(&harness, listing, cx);
-    let contracts = searches();
-    assert_eq!(
-        contracts.len(),
-        1,
-        "opening searches the product's contracts before selecting"
-    );
-    let contracts = contracts[0].as_ref().expect("a contract search");
-    assert_eq!(contracts.query, "NQ");
-    assert_eq!(
-        query(cx).as_deref(),
-        Some(""),
-        "opening leaves the query empty"
-    );
-    complete_fixture_search_with(
-        &harness,
-        contracts,
-        vec![
-            nq_contract("NQH7", "CME", "20270319"),
-            nq_contract("NQZ6", "CME", "20261218"),
-            nq_contract("NQZ6", "CME-Delayed", "20261218"),
-        ],
-    );
-    harness.pane.update(cx, |pane, cx| {
-        assert_eq!(pane.poll_market_worker(cx), 1);
-    });
-    let selected = searches();
-    assert_eq!(selected.len(), 1, "the front month is selected at once");
-    let selected = selected[0].as_ref().expect_err("a chart selection");
-    assert_eq!(
-        (selected.symbol.as_str(), selected.exchange.as_str()),
-        ("NQZ6", "CME")
-    );
+    let selected = select_listed_front_month(&harness, cx);
     cx.read(|cx| assert_eq!(harness.window.read(cx).toaster.notices(), []));
     harness.deliver(
         PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::CatalogSwitch {
@@ -5589,6 +5535,69 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
             )
         );
     });
+}
+
+fn select_listed_front_month(
+    harness: &PaneHarness,
+    cx: &mut VisualTestContext,
+) -> aeris_desktop::market_worker::CatalogSelectionRequest {
+    let commands = harness.commands.as_ref().expect("command receiver");
+    let searches = || {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MarketWorkerCommand::ProviderSearch(request) => Some(Ok(request)),
+                MarketWorkerCommand::SelectCatalog(request) => Some(Err(request)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let query = |cx: &mut VisualTestContext| symbol_query(harness, cx);
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.choose_symbol_scope(SymbolSearchScope::Provider("rithmic"), window, cx);
+        });
+    });
+    let listing = searches();
+    assert_eq!(listing.len(), 1, "provider switch sends one listing search");
+    let listing = listing[0].as_ref().expect("a listing search");
+    assert_eq!(listing.provider, "rithmic");
+    assert_eq!(listing.query, "", "an empty query lists products");
+    assert_eq!(query(cx).as_deref(), Some(""));
+    choose_front_month(harness, listing, cx);
+    let contracts = searches();
+    assert_eq!(
+        contracts.len(),
+        1,
+        "opening searches the product's contracts before selecting"
+    );
+    let contracts = contracts[0].as_ref().expect("a contract search");
+    assert_eq!(contracts.query, "NQ");
+    assert_eq!(
+        query(cx).as_deref(),
+        Some(""),
+        "opening leaves the query empty"
+    );
+    complete_fixture_search_with(
+        harness,
+        contracts,
+        vec![
+            nq_contract("NQH7", "CME", "20270319"),
+            nq_contract("NQZ6", "CME", "20261218"),
+            nq_contract("NQZ6", "CME-Delayed", "20261218"),
+        ],
+    );
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+    });
+    let mut selected = searches().into_iter();
+    let (Some(Err(selected)), None) = (selected.next(), selected.next()) else {
+        panic!("expected exactly one front-month selection");
+    };
+    assert_eq!(
+        (selected.symbol.as_str(), selected.exchange.as_str()),
+        ("NQZ6", "CME")
+    );
+    *selected
 }
 
 fn nq_contract(symbol: &str, exchange: &str, expiration: &str) -> ProviderInstrumentSummary {
