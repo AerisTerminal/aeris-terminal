@@ -305,6 +305,22 @@ pub(super) fn run(
     end
 }
 
+fn order_login_failed(error: RithmicSessionError, shutdown: &AtomicBool) -> SessionEnd {
+    if shutdown.load(Ordering::Acquire) || error == RithmicSessionError::Cancelled {
+        return SessionEnd::Shutdown;
+    }
+    SessionEnd::OrderLoginFailed {
+        reason: match error {
+            RithmicSessionError::LoginRejected => "Rithmic rejected your order routing login. \
+                Check your login details. If they’re correct, contact your provider to enable Aeris \
+                for order routing on your account."
+                .into(),
+            _ => format!("the order plant login failed: {error}"),
+        },
+        retry: error.retry_disposition(),
+    }
+}
+
 /// Logs in to both plants with the saved login and reports whether its accounts are demo
 /// or live.
 fn open(
@@ -327,29 +343,13 @@ fn open(
         .credentials()
         .map_err(|_| SessionEnd::Idle("the saved Rithmic login is unreadable".into()))?;
     report_status(link, clock, BrokerVenueStatus::Connecting);
-    let login_failed = |plant: &str, error: RithmicSessionError| {
-        if shutdown.load(Ordering::Acquire) || error == RithmicSessionError::Cancelled {
-            return SessionEnd::Shutdown;
-        }
-        let reason = format!("the {plant} plant login failed: {error}");
-        match error.retry_disposition() {
-            RetryDisposition::Transient => SessionEnd::Lost(reason),
-            RetryDisposition::Terminal => SessionEnd::Idle(reason),
-        }
-    };
     let orders = RithmicSession::discover_and_login_orders(
         credentials,
         application(),
         RithmicSessionLimits::default(),
         Some(Arc::clone(shutdown)),
     )
-    .map_err(|error| match login_failed("order", error) {
-        SessionEnd::Lost(reason) | SessionEnd::Idle(reason) => SessionEnd::OrderLoginFailed {
-            reason,
-            retry: error.retry_disposition(),
-        },
-        end => end,
-    })?;
+    .map_err(|error| order_login_failed(error, shutdown))?;
     let metadata = orders.login_metadata();
     let system_name = metadata.system_name.clone();
     let environment = translate::environment(metadata.gateway, &system_name);
@@ -364,7 +364,14 @@ fn open(
             if let Err(close) = orders.close() {
                 diagnostic!("Aeris broker venue order plant did not log out cleanly: {close}");
             }
-            Err(login_failed("P&L", error))
+            if shutdown.load(Ordering::Acquire) || error == RithmicSessionError::Cancelled {
+                return Err(SessionEnd::Shutdown);
+            }
+            let reason = format!("the P&L plant login failed: {error}");
+            Err(match error.retry_disposition() {
+                RetryDisposition::Transient => SessionEnd::Lost(reason),
+                RetryDisposition::Terminal => SessionEnd::Idle(reason),
+            })
         }
     }
 }
@@ -885,7 +892,42 @@ fn format_spaced_account_name(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::format_spaced_account_name;
+    use super::*;
+
+    #[test]
+    fn order_login_guidance_preserves_retry_and_shutdown_decisions() {
+        let shutdown = AtomicBool::new(false);
+        for (error, retry) in [
+            (
+                RithmicSessionError::LoginRejected,
+                RetryDisposition::Terminal,
+            ),
+            (
+                RithmicSessionError::ConcurrentLogin,
+                RetryDisposition::Terminal,
+            ),
+            (RithmicSessionError::Transport, RetryDisposition::Transient),
+        ] {
+            let SessionEnd::OrderLoginFailed {
+                reason,
+                retry: actual,
+            } = order_login_failed(error, &shutdown)
+            else {
+                panic!("expected order login failure");
+            };
+            assert_eq!(actual, retry);
+            if error == RithmicSessionError::LoginRejected {
+                assert!(reason.contains("provider") && reason.contains("enable Aeris"));
+            } else {
+                assert!(reason.contains(&error.to_string()));
+            }
+        }
+        shutdown.store(true, Ordering::Release);
+        assert!(matches!(
+            order_login_failed(RithmicSessionError::LoginRejected, &shutdown),
+            SessionEnd::Shutdown
+        ));
+    }
 
     #[test]
     fn formats_concatenated_rithmic_account_names_cleanly() {
