@@ -55,6 +55,7 @@ use super::symbol_entry::SymbolEntry;
 use super::*;
 use aeris_chart_integration::{ChartTradingSession, TradingSessionCalendar};
 use aeris_localization::{tr, tr_count, workspace};
+use aeris_market_runtime::SelectionError;
 use aeris_observability::diagnostic;
 use std::rc::Rc;
 
@@ -2702,7 +2703,18 @@ impl WorkspaceSurface {
                 sequence,
                 browser_generation,
                 result,
-            } => self.finish_catalog_switch(sequence, browser_generation, result.ok(), cx),
+            } => match result {
+                Ok((instrument, interval)) => {
+                    self.apply_catalog_switch(
+                        sequence,
+                        browser_generation,
+                        instrument,
+                        interval,
+                        cx,
+                    );
+                }
+                Err(error) => self.reject_catalog_switch(sequence, browser_generation, &error, cx),
+            },
             LocalCommandOutcome::DefaultSwitch { sequence, result } => {
                 self.apply_default_switch(sequence, result.ok(), cx);
             }
@@ -2738,20 +2750,6 @@ impl WorkspaceSurface {
             LocalCommandOutcome::StudyRemovalFailed { study_id } => {
                 self.apply_study_removal_failure(study_id, cx);
             }
-        }
-    }
-
-    fn finish_catalog_switch(
-        &mut self,
-        sequence: u64,
-        browser_generation: u64,
-        selection: Option<(InstallProviderInstrument, ChartInterval)>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((instrument, interval)) = selection {
-            self.apply_catalog_switch(sequence, browser_generation, instrument, interval, cx);
-        } else {
-            self.reject_catalog_switch(sequence, browser_generation, cx);
         }
     }
 
@@ -4327,6 +4325,7 @@ impl WorkspaceSurface {
         &mut self,
         sequence: u64,
         browser_generation: u64,
+        error: &SelectionError,
         cx: &mut Context<Self>,
     ) {
         let provider = self
@@ -4341,11 +4340,22 @@ impl WorkspaceSurface {
         {
             self.market_state.symbol_selection_pending = false;
             self.symbol_entry.forget_pending_selection();
-            Self::post_symbol_selection_notice(
-                provider,
-                tr!(workspace::MARKET_SELECTION_FAILED),
-                cx,
-            );
+            let detail = match error {
+                SelectionError::CatalogRejected(reason) => {
+                    catalog_rejection_message(*reason, ProviderCatalogCommand::Selection, provider)
+                }
+                SelectionError::InstrumentUnavailable => catalog_rejection_message(
+                    ProviderCatalogRejectionReason::InstrumentUnavailable,
+                    ProviderCatalogCommand::Selection,
+                    provider,
+                ),
+                SelectionError::UnsupportedInterval => tr!(workspace::TIMEFRAME_UNAVAILABLE).into(),
+                SelectionError::Superseded => tr!(workspace::CATALOG_SEARCH_SUPERSEDED).into(),
+                SelectionError::InvalidViewport | SelectionError::DemandRejected(_) => {
+                    tr!(workspace::MARKET_SELECTION_FAILED).into()
+                }
+            };
+            Self::post_symbol_selection_notice(provider, &detail, cx);
             cx.notify();
         }
     }

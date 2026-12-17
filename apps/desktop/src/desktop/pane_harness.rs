@@ -3936,7 +3936,7 @@ fn pane_harness_catalog_request_fences_old_series_before_catalog_reply(cx: &mut 
     let failure = LocalCommandOutcome::CatalogSwitch {
         sequence: request.sequence,
         browser_generation: request.browser_generation,
-        result: Err("catalog failed".into()),
+        result: Err(aeris_market_runtime::SelectionError::InstrumentUnavailable),
     };
     harness
         .publications
@@ -5494,7 +5494,17 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
     cx: &mut TestAppContext,
 ) {
     let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
-    let (harness, cx) = PaneHarness::open(cx);
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let previous_chart = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .chart
+            .as_ref()
+            .expect("original chart")
+            .entity_id()
+    });
     let commands = harness.commands.as_ref().expect("command receiver");
     let searches = || {
         std::iter::from_fn(|| commands.try_recv().ok())
@@ -5551,6 +5561,34 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
         ("NQZ6", "CME")
     );
     cx.read(|cx| assert_eq!(harness.window.read(cx).toaster.notices(), []));
+    harness.deliver(
+        PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::CatalogSwitch {
+            sequence: selected.sequence,
+            browser_generation: selected.browser_generation,
+            result: Err(aeris_market_runtime::SelectionError::CatalogRejected(
+                ProviderCatalogRejectionReason::SubscriptionRejected,
+            )),
+        }),
+        cx,
+    );
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(
+            pane.chart.as_ref().map(Entity::entity_id),
+            Some(previous_chart)
+        );
+        let notices = harness.window.read(cx).toaster.notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "Market selection unavailable");
+        assert_eq!(
+            notices[0].detail,
+            catalog_rejection_message(
+                ProviderCatalogRejectionReason::SubscriptionRejected,
+                ProviderCatalogCommand::Selection,
+                ProviderId::find("rithmic").expect("Rithmic provider"),
+            )
+        );
+    });
 }
 
 fn nq_contract(symbol: &str, exchange: &str, expiration: &str) -> ProviderInstrumentSummary {
@@ -5895,7 +5933,9 @@ fn rejected_catalog_requests(
         let failure = LocalCommandOutcome::CatalogSwitch {
             sequence: request.sequence,
             browser_generation: request.browser_generation,
-            result: Err("private-credential-sentinel".into()),
+            result: Err(aeris_market_runtime::SelectionError::DemandRejected(
+                "private-credential-sentinel".into(),
+            )),
         };
         harness
             .publications
