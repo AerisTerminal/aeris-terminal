@@ -4769,7 +4769,7 @@ mod trading_corruption_tests {
                 .open(directory)
                 .expect("live trading directory handle");
             assert!(quarantine(&database).is_err());
-            assert_database_files([database.clone(), wal.clone(), shm.clone()]);
+            assert_database_files([database.clone(), wal, shm]);
             drop(locked);
         }
         #[cfg(target_os = "macos")]
