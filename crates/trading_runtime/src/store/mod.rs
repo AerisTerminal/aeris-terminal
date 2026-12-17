@@ -90,7 +90,7 @@ use std::{
 /// A failure opening or preparing the authoritative trading database.
 #[derive(Debug)]
 pub enum StoreError {
-    /// SQLite reported that the existing database does not pass `quick_check`.
+    /// The existing database is structurally invalid or failed SQLite integrity checks.
     Corrupt {
         path: PathBuf,
         newest_backup: Option<PathBuf>,
@@ -1891,6 +1891,27 @@ mod tests {
             assert_eq!(fs::read(&path).expect("fixture reads"), bytes);
             fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
         }
+    }
+
+    #[test]
+    fn quick_check_copy_io_does_not_mark_a_healthy_database_corrupt() {
+        let path = temporary_database("preflight-copy-io");
+        let connection = Connection::open(&path).expect("fixture opens");
+        create_schema_at(&connection, SCHEMA_VERSION);
+        drop(connection);
+        let before_hash = file_hash(&path);
+
+        let error = preflight_with_copy(&path, |_, _| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "injected disk full",
+            ))
+        })
+        .expect_err("an uninspected database must not open");
+        assert_eq!(file_hash(&path), before_hash);
+        assert!(matches!(error, StoreError::Other(_)), "{error}");
+        preflight_existing_database(&path).expect("the fixture is healthy");
+        fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
     }
 
     #[test]

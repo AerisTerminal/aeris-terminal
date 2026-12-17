@@ -67,4 +67,6 @@ pub use startup_marker::{
     STARTUP_COMPLETE_FILENAME, STARTUP_COMPLETE_SCHEMA_VERSION, StartupComplete,
     read_startup_complete, record_startup_complete, startup_complete_path,
 };
-pub use store_schema::{LiveStoreSchema, read_live_store_schema, trading_database_path};
+pub use store_schema::{
+    LiveStoreSchema, pending_trading_quarantine, read_live_store_schema, trading_database_path,
+};

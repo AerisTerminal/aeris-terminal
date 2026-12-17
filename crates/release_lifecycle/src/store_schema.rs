@@ -21,6 +21,14 @@ pub fn trading_database_path(data_root: &Path) -> PathBuf {
     data_root.join("trading").join("trading.sqlite3")
 }
 
+/// The staging directory for an interrupted trading database quarantine.
+#[must_use]
+pub fn pending_trading_quarantine(database: &Path) -> PathBuf {
+    let mut path = database.as_os_str().to_owned();
+    path.push(".quarantine-pending");
+    PathBuf::from(path)
+}
+
 /// The trading store schema a rollback must respect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LiveStoreSchema {
@@ -59,6 +67,10 @@ impl LiveStoreSchema {
 /// Returns [`LifecycleError::RollbackFailed`] when the database or its log cannot be read or the
 /// file is not a SQLite database, so a rollback fails closed.
 pub fn read_live_store_schema(database: &Path) -> Result<LiveStoreSchema, LifecycleError> {
+    match fs::symlink_metadata(pending_trading_quarantine(database)) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => return Err(LifecycleError::RollbackFailed),
+    }
     let metadata = match fs::symlink_metadata(database) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -98,7 +110,9 @@ pub fn read_live_store_schema(database: &Path) -> Result<LiveStoreSchema, Lifecy
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveStoreSchema, read_live_store_schema, trading_database_path};
+    use super::{
+        LiveStoreSchema, pending_trading_quarantine, read_live_store_schema, trading_database_path,
+    };
     use crate::LifecycleError;
     use std::{fs, path::PathBuf};
 
@@ -127,6 +141,13 @@ mod tests {
             Ok(LiveStoreSchema::Absent)
         );
         fs::create_dir_all(database.parent().expect("trading folder")).expect("trading folder");
+        let pending = pending_trading_quarantine(&database);
+        fs::create_dir(&pending).expect("interrupted quarantine");
+        assert_eq!(
+            read_live_store_schema(&database),
+            Err(LifecycleError::RollbackFailed)
+        );
+        fs::remove_dir(pending).expect("clear interrupted quarantine");
         fs::write(&database, b"").expect("empty database");
         assert_eq!(
             read_live_store_schema(&database),

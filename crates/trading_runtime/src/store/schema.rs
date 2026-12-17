@@ -669,29 +669,43 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 ];
 
 pub(crate) fn preflight_existing_database(path: &Path) -> Result<(), StoreError> {
+    preflight_with_copy(path, copy_database_files)
+}
+
+pub(super) fn preflight_with_copy(
+    path: &Path,
+    copy: impl FnOnce(&Path, &Path) -> std::io::Result<PathBuf>,
+) -> Result<(), StoreError> {
     const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
     let mut header = [0_u8; SQLITE_HEADER.len()];
-    fs::File::open(path)
-        .and_then(|mut file| file.read_exact(&mut header))
-        .map_err(|error| {
-            corrupt_error(path, format!("SQLite header could not be read: {error}"))
-        })?;
+    match fs::File::open(path).and_then(|mut file| file.read_exact(&mut header)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(corrupt_error(path, "SQLite header is truncated"));
+        }
+        Err(error) => {
+            return Err(preflight_unavailable(
+                path,
+                format_args!("SQLite header could not be read: {error}"),
+            ));
+        }
+    }
     if &header != SQLITE_HEADER {
         return Err(corrupt_error(path, "SQLite header is missing or invalid"));
     }
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
         .file_name()
-        .ok_or_else(|| corrupt_error(path, "database path has no file name"))?;
+        .ok_or_else(|| preflight_unavailable(path, "database path has no file name"))?;
     let scratch = scratch_directory(parent, file_name, PREFLIGHT_SCRATCH);
     fs::create_dir(&scratch).map_err(|error| {
-        corrupt_error(
+        preflight_unavailable(
             path,
-            format!("quick_check scratch directory could not be created: {error}"),
+            format_args!("scratch directory could not be created: {error}"),
         )
     })?;
-    let checked = copy_database_files(path, &scratch)
-        .map_err(|error| corrupt_error(path, format!("quick_check {error}")))
+    let checked = copy(path, &scratch)
+        .map_err(|error| preflight_unavailable(path, error))
         .and_then(|copy| preflight_database_copy(path, &copy));
     if let Err(error) = remove_preflight_scratch(&scratch, file_name) {
         aeris_observability::diagnostic!(
@@ -705,20 +719,31 @@ pub(crate) fn preflight_existing_database(path: &Path) -> Result<(), StoreError>
 /// Copies the database file and its SQLite sidecars into `scratch` and returns the copy's
 /// path. The original is never opened through SQLite: even a read-only connection to a
 /// WAL database creates `-wal` and `-shm` files beside it.
-pub(super) fn copy_database_files(database: &Path, scratch: &Path) -> Result<PathBuf, String> {
+pub(super) fn copy_database_files(database: &Path, scratch: &Path) -> std::io::Result<PathBuf> {
+    use std::io;
+
     let file_name = database
         .file_name()
-        .ok_or_else(|| "database path has no file name".to_string())?;
+        .ok_or_else(|| io::Error::other("database path has no file name"))?;
     let copy = scratch.join(file_name);
-    fs::copy(database, &copy).map_err(|error| format!("database copy failed: {error}"))?;
-    for suffix in ["-wal", "-shm"] {
-        let source = PathBuf::from(format!("{}{suffix}", database.display()));
-        if source.is_file() {
-            fs::copy(
-                &source,
-                scratch.join(format!("{}{suffix}", file_name.to_string_lossy())),
-            )
-            .map_err(|error| format!("sidecar copy failed: {error}"))?;
+    fs::copy(database, &copy)
+        .map_err(|error| io::Error::new(error.kind(), format!("database copy failed: {error}")))?;
+    for name in sqlite_copy_names(file_name).into_iter().skip(1) {
+        let source = database.with_file_name(&name);
+        match fs::metadata(&source) {
+            Ok(metadata) if metadata.is_file() => {
+                fs::copy(&source, scratch.join(name)).map_err(|error| {
+                    io::Error::new(error.kind(), format!("sidecar copy failed: {error}"))
+                })?;
+            }
+            Ok(_) => return Err(io::Error::other("database sidecar is not a regular file")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!("sidecar could not be inspected: {error}"),
+                ));
+            }
         }
     }
     Ok(copy)
@@ -761,11 +786,11 @@ pub(super) fn is_owned_scratch_name(name: &std::ffi::OsStr, prefix: &str) -> boo
 
 /// The database copy and the SQLite sidecars a scratch directory may hold.
 pub(super) fn sqlite_copy_names(database_name: &std::ffi::OsStr) -> [std::ffi::OsString; 3] {
-    [
-        database_name.to_os_string(),
-        format!("{}-wal", database_name.to_string_lossy()).into(),
-        format!("{}-shm", database_name.to_string_lossy()).into(),
-    ]
+    ["", "-wal", "-shm"].map(|suffix| {
+        let mut name = database_name.to_os_string();
+        name.push(suffix);
+        name
+    })
 }
 
 pub(super) fn is_migration_backup(name: &std::ffi::OsStr) -> bool {
@@ -863,33 +888,20 @@ pub(super) fn preflight_database_copy(
     copy_path: &Path,
 ) -> Result<(), StoreError> {
     let connection = Connection::open_with_flags(copy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .map_err(|error| {
-            corrupt_error(
-                original_path,
-                format!("quick_check could not open the file: {error}"),
-            )
-        })?;
+        .map_err(|error| sqlite_preflight_error(original_path, "open the copy", &error))?;
     connection
         .busy_timeout(std::time::Duration::from_millis(5_000))
-        .map_err(|error| {
-            corrupt_error(
-                original_path,
-                format!("quick_check timeout setup failed: {error}"),
-            )
-        })?;
+        .map_err(|error| sqlite_preflight_error(original_path, "set up the timeout", &error))?;
     let detail = connection
         .pragma_query_value(None, "quick_check", |row| row.get::<_, String>(0))
-        .map_err(|error| corrupt_error(original_path, format!("quick_check failed: {error}")))?;
+        .map_err(|error| sqlite_preflight_error(original_path, "run quick_check", &error))?;
     if detail != "ok" {
         return Err(corrupt_error(original_path, detail));
     }
     let version = connection
         .pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))
         .map_err(|error| {
-            corrupt_error(
-                original_path,
-                format!("schema version could not be read: {error}"),
-            )
+            sqlite_preflight_error(original_path, "read the schema version", &error)
         })?;
     if version == 0 {
         let user_tables: u32 = connection
@@ -899,12 +911,7 @@ pub(super) fn preflight_database_copy(
                 [],
                 |row| row.get(0),
             )
-            .map_err(|error| {
-                corrupt_error(
-                    original_path,
-                    format!("SQLite schema could not be inspected: {error}"),
-                )
-            })?;
+            .map_err(|error| sqlite_preflight_error(original_path, "inspect the schema", &error))?;
         if user_tables == 0 {
             return Err(corrupt_error(
                 original_path,
@@ -919,6 +926,23 @@ pub(super) fn preflight_database_copy(
         });
     }
     Ok(())
+}
+
+fn preflight_unavailable(path: &Path, detail: impl fmt::Display) -> StoreError {
+    StoreError::Other(format!(
+        "trading database {} could not be checked: {detail}",
+        path.display()
+    ))
+}
+
+fn sqlite_preflight_error(path: &Path, operation: &str, error: &rusqlite::Error) -> StoreError {
+    let detail = format!("could not {operation}: {error}");
+    match error.sqlite_error_code() {
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase) => {
+            corrupt_error(path, detail)
+        }
+        _ => preflight_unavailable(path, detail),
+    }
 }
 
 pub(super) fn retain_newest_backups(directory: &Path, retention: usize) -> Result<(), String> {

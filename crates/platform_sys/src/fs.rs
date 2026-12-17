@@ -142,6 +142,31 @@ pub fn move_file(source: &Path, destination: &Path) -> io::Result<()> {
     fs::rename(source, destination)
 }
 
+/// Moves a file or directory within one volume and synchronizes the affected directories.
+/// Callers must serialize access to both paths.
+///
+/// # Errors
+/// Returns an error if the destination is occupied or a move or synchronization fails.
+/// A synchronization error can occur after the name has moved.
+pub fn move_to_vacant_path(source: &Path, destination: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination is occupied",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    replace_file(source, destination)?;
+    #[cfg(unix)]
+    if source.parent() != destination.parent() {
+        sync_parent_directory(source)?;
+    }
+    Ok(())
+}
+
 /// Removes staged temporaries for `file_name` from `directory`.
 ///
 /// # Errors

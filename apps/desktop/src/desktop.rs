@@ -108,6 +108,7 @@ mod time_sales_panel;
 mod toaster;
 mod trade_copier_view;
 mod trading_hotkeys;
+mod trading_quarantine;
 mod trading_report;
 mod update;
 mod volume_dialog;
@@ -4520,6 +4521,9 @@ fn start_readiness_trading(
     ),
     String,
 > {
+    if trading_quarantine::is_pending(database).map_err(|error| error.to_string())? {
+        return Err("trading database quarantine recovery is pending".to_string());
+    }
     let copy = aeris_trading_runtime::ReadinessDatabaseCopy::create(database)
         .map_err(|error| error.to_string())?;
     let trading = start_trading_service(copy.database_path().to_path_buf())
@@ -4560,6 +4564,12 @@ fn trading_database_path() -> Result<std::path::PathBuf, aeris_trading_runtime::
 fn start_trading_service(
     database_path: std::path::PathBuf,
 ) -> Result<aeris_trading_runtime::TradingService, aeris_trading_runtime::StoreError> {
+    trading_quarantine::recover(&database_path).map_err(|error| {
+        aeris_trading_runtime::StoreError::Other(format!(
+            "trading database quarantine recovery failed for {}: {error}",
+            database_path.display()
+        ))
+    })?;
     aeris_trading_runtime::TradingService::start(aeris_trading_runtime::TradingServiceConfig {
         database_path,
         retention: aeris_trading_runtime::TradingRetention::default(),
@@ -4583,36 +4593,6 @@ fn trading_corruption_message(
     )
 }
 
-fn quarantine_trading_database(database: &std::path::Path) -> Result<std::path::PathBuf, String> {
-    let directory = database
-        .parent()
-        .ok_or_else(|| "trading database has no parent directory".to_string())?;
-    let unix = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| "system clock precedes Unix epoch".to_string())?
-        .as_millis();
-    let quarantine = directory.join(format!("trading.corrupt-{unix}.sqlite3"));
-    for suffix in ["-wal", "-shm"] {
-        let source = std::path::PathBuf::from(format!("{}{suffix}", database.display()));
-        if source.exists() {
-            let destination = std::path::PathBuf::from(format!("{}{suffix}", quarantine.display()));
-            aeris_platform_runtime::fs::move_file(&source, &destination).map_err(|error| {
-                format!(
-                    "trading sidecar {} could not be quarantined: {error}",
-                    source.display()
-                )
-            })?;
-        }
-    }
-    aeris_platform_runtime::fs::move_file(database, &quarantine).map_err(|error| {
-        format!(
-            "trading database {} could not be quarantined: {error}",
-            database.display()
-        )
-    })?;
-    Ok(quarantine)
-}
-
 fn handle_trading_corruption(
     account_service: &aeris_account_runtime::AccountService,
     path: &std::path::Path,
@@ -4625,7 +4605,7 @@ fn handle_trading_corruption(
     );
     let message = trading_corruption_message(path, newest_backup);
     match aeris_platform_runtime::confirm_message_box("Aeris Terminal", &message) {
-        Ok(true) => match quarantine_trading_database(path) {
+        Ok(true) => match trading_quarantine::quarantine(path) {
             Ok(quarantine) => {
                 diagnostic!(
                     "Aeris corrupt trading database quarantined at {}",
@@ -4653,7 +4633,13 @@ fn handle_trading_corruption(
 
 #[cfg(test)]
 mod trading_corruption_tests {
-    use super::{quarantine_trading_database, trading_corruption_message};
+    use super::{
+        trading_corruption_message,
+        trading_quarantine::{quarantine, quarantine_with_move, recover},
+    };
+    use aeris_platform_runtime::fs::move_to_vacant_path;
+    use aeris_release_lifecycle::pending_trading_quarantine;
+    use std::{fs, path::PathBuf};
 
     #[test]
     fn corruption_message_names_database_backup_and_requires_confirmation() {
@@ -4669,36 +4655,96 @@ mod trading_corruption_tests {
 
     #[test]
     fn confirmed_quarantine_moves_database_and_sidecars_together() {
+        let [database, wal, shm] = database_fixture("success");
+        let archived = quarantine(&database).expect("quarantine succeeds");
+        assert!([&database, &wal, &shm].iter().all(|path| !path.exists()));
+        assert_database_files([
+            archived.clone(),
+            archived.with_extension("sqlite3-wal"),
+            archived.with_extension("sqlite3-shm"),
+        ]);
+        let directory = database.parent().expect("fixture parent");
+        assert_eq!(fs::read_dir(directory).expect("directory").count(), 1);
+        fs::remove_dir_all(directory).expect("fixture cleanup");
+    }
+
+    fn database_fixture(label: &str) -> [PathBuf; 3] {
         let directory = std::env::temp_dir().join(format!(
-            "aeris-corruption-quarantine-{}-{}",
+            "aeris-quarantine-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("clock")
                 .as_nanos()
         ));
-        std::fs::create_dir_all(&directory).expect("fixture directory");
+        fs::create_dir(&directory).expect("fixture directory");
         let database = directory.join("trading.sqlite3");
-        std::fs::write(&database, b"database").expect("database fixture");
-        std::fs::write(format!("{}-wal", database.display()), b"wal").expect("WAL fixture");
-        std::fs::write(format!("{}-shm", database.display()), b"shm").expect("SHM fixture");
+        let wal = database.with_extension("sqlite3-wal");
+        let shm = database.with_extension("sqlite3-shm");
+        fs::write(&database, b"database").expect("database fixture");
+        fs::write(&wal, b"wal").expect("WAL fixture");
+        fs::write(&shm, b"shm").expect("SHM fixture");
+        [database, wal, shm]
+    }
 
-        let quarantine = quarantine_trading_database(&database).expect("quarantine succeeds");
+    fn assert_database_files(paths: [PathBuf; 3]) {
+        assert_eq!(
+            paths.map(|path| fs::read(path).expect("database file present")),
+            [b"database".to_vec(), b"wal".to_vec(), b"shm".to_vec()]
+        );
+    }
 
-        assert!(!database.exists());
-        assert_eq!(
-            std::fs::read(&quarantine).expect("database moved"),
-            b"database"
+    #[test]
+    fn failed_quarantine_restores_database_and_sidecars() {
+        let [database, wal, shm] = database_fixture("failure");
+        let error = quarantine_with_move(&database, |source, destination| {
+            if source == shm {
+                return Err(std::io::Error::other("injected rename failure"));
+            }
+            move_to_vacant_path(source, destination)
+        })
+        .expect_err("mid-transaction move must fail");
+        assert!(
+            error.to_string().contains("injected rename failure"),
+            "{error}"
         );
+        let directory = database.parent().expect("fixture parent").to_path_buf();
+        assert_database_files([database, wal, shm]);
         assert_eq!(
-            std::fs::read(format!("{}-wal", quarantine.display())).expect("WAL moved"),
-            b"wal"
+            fs::read_dir(&directory).expect("fixture remains").count(),
+            3
         );
+        fs::remove_dir_all(directory).expect("fixture cleanup");
+    }
+
+    #[test]
+    fn startup_recovers_an_interrupted_quarantine_without_overwriting_files() {
+        let [database, wal, shm] = database_fixture("interrupted");
+        let pending = pending_trading_quarantine(&database);
+        fs::create_dir(&pending).expect("stage quarantine");
+        for source in [&database, &wal] {
+            move_to_vacant_path(
+                source,
+                &pending.join(source.file_name().expect("fixture name")),
+            )
+            .expect("partially move the database group");
+        }
+        // A competing WAL must stop recovery without overwriting either version.
+        fs::write(&wal, b"another WAL").expect("insert conflicting file");
+        assert!(recover(&database).is_err());
         assert_eq!(
-            std::fs::read(format!("{}-shm", quarantine.display())).expect("SHM moved"),
-            b"shm"
+            fs::read(&wal).expect("keep conflicting WAL"),
+            b"another WAL"
         );
-        std::fs::remove_dir_all(directory).expect("fixture cleanup");
+        assert!(!database.exists(), "recovery failed closed");
+        fs::remove_file(&wal).expect("remove fixture conflict");
+
+        recover(&database).expect("retry restores the original database group");
+        recover(&database).expect("completed recovery is idempotent");
+        assert!(!pending.exists());
+        let directory = database.parent().expect("fixture parent").to_path_buf();
+        assert_database_files([database, wal, shm]);
+        fs::remove_dir_all(directory).expect("fixture cleanup");
     }
 }
 
