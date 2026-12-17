@@ -157,8 +157,8 @@ struct ChartActions {
 impl ChartActions {
     fn new(state: ChartContextMenuState) -> Self {
         let [
-            copy,
             reset,
+            copy,
             capture,
             settings,
             horizontal,
@@ -169,7 +169,7 @@ impl ChartActions {
             close,
         ] = chart_context_menu_items(state);
         Self {
-            main: [copy, reset, capture, settings],
+            main: [reset, copy, capture, settings],
             split: horizontal.enabled.then_some([horizontal, vertical]),
             extra: [hidden, drawings, indicators, close]
                 .into_iter()
@@ -349,18 +349,18 @@ pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartCo
     let split = state.enabled(ChartContextMenuState::SPLIT);
     [
         ChartContextMenuItem {
-            id: "chart_context_copy_price",
-            icon: HugeIcon::Copy,
-            label: tr!(chart_menu::COPY_PRICE),
-            enabled: state.enabled(ChartContextMenuState::COPY_PRICE),
-            action: ChartContextAction::CopyPrice,
-        },
-        ChartContextMenuItem {
             id: "chart_context_reset_view",
             icon: HugeIcon::RefreshV2,
             label: tr!(chart_menu::RESET_VIEW),
             enabled: state.enabled(ChartContextMenuState::READY),
             action: ChartContextAction::Reset,
+        },
+        ChartContextMenuItem {
+            id: "chart_context_copy_price",
+            icon: HugeIcon::Copy,
+            label: tr!(chart_menu::COPY_PRICE),
+            enabled: state.enabled(ChartContextMenuState::COPY_PRICE),
+            action: ChartContextAction::CopyPrice,
         },
         ChartContextMenuItem {
             id: "chart_context_capture",

@@ -3926,6 +3926,9 @@ mod timeframe_input {
             terminal.open_chart_context_menu(menu, cx);
         });
         cx.run_until_parked();
+        let reset = cx
+            .debug_bounds("chart_context_reset_view")
+            .expect("reset view");
         let price = cx
             .debug_bounds("chart_context_copy_price")
             .expect("copy price");
@@ -3938,7 +3941,8 @@ mod timeframe_input {
             .expect("stacked");
         let image = cx.debug_bounds("capture_chart_copy").expect("copy image");
         assert_eq!(price.size.height, px(24.0));
-        assert_eq!(capture.origin.y - price.origin.y, px(52.0));
+        assert_eq!(price.origin.y - reset.origin.y, px(26.0));
+        assert_eq!(capture.origin.y - reset.origin.y, px(52.0));
         assert_eq!(left.size.height, px(28.0));
         assert_eq!(left.origin.y, right.origin.y);
         assert_eq!(right.origin.x - left.right(), px(4.0));
@@ -6340,16 +6344,19 @@ fn chart_context_remove_actions_use_destructive_color() {
         pane_count: 1,
         flags: 0,
     });
-    assert_eq!(items[1].icon, super::HugeIcon::RefreshV2);
-    assert_eq!(items[0].icon, super::HugeIcon::Copy);
-    assert_eq!(items[0].label, "Copy price");
-    assert!(!items[0].enabled);
-    assert_eq!(items[0].action, super::ChartContextAction::CopyPrice);
+    assert_eq!(
+        (items[0].action, items[0].icon),
+        (Action::Reset, super::HugeIcon::RefreshV2)
+    );
+    assert_eq!(items[1].icon, super::HugeIcon::Copy);
+    assert_eq!(items[1].label, "Copy price");
+    assert!(!items[1].enabled);
+    assert_eq!(items[1].action, Action::CopyPrice);
     let copy_ready = super::chart_context_menu_items(super::ChartContextMenuState {
         pane_count: 1,
         flags: super::ChartContextMenuState::COPY_PRICE,
     });
-    assert!(copy_ready[0].enabled);
+    assert!(copy_ready[1].enabled);
     assert_eq!(items[2].action, super::ChartContextAction::CaptureMenu);
     assert_eq!(items[2].label, "Capture chart");
     assert!(!items[2].enabled);
