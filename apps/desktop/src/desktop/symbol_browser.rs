@@ -244,6 +244,41 @@ impl ProviderLane {
             .is_some_and(|search| search.lane == SymbolSearchLane::Query)
     }
 
+    /// Narrow only dated contracts from an answered product search. The original
+    /// request still authorizes selection. A broader query needs a fresh answer.
+    fn narrow_contracts(&mut self, query: &str) -> bool {
+        let Some(previous) = self.completed_query.as_deref() else {
+            return false;
+        };
+        if previous.is_empty()
+            || self.pending.is_some()
+            || query.len() <= previous.len()
+            || !query
+                .get(..previous.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(previous))
+        {
+            return false;
+        }
+        self.results.retain(|row| {
+            row.kind == ProviderInstrumentKind::Instrument
+                && row.expiration_date.is_some()
+                && product_code(row).is_some_and(|root| {
+                    previous
+                        .get(..root.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(root))
+                })
+                && row
+                    .symbol
+                    .get(..query.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(query))
+        });
+        if self.results.is_empty() {
+            return false;
+        }
+        self.completed_query = Some(query.to_owned());
+        true
+    }
+
     fn lists(&self, query: &str) -> bool {
         !self.results.is_empty() && self.completed_query.as_deref() == Some(query)
     }
@@ -432,7 +467,7 @@ impl SymbolBrowser {
         NonZeroUsize::new(self.next_search_id).unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Sends `query` to every lane at once. A lane still waiting for an older search drops
+    /// Search lanes that cannot narrow their results. A lane waiting for an older search drops
     /// that reply when it arrives.
     pub(crate) fn begin_search(
         &mut self,
@@ -446,22 +481,25 @@ impl SymbolBrowser {
         Ok(self
             .lanes
             .iter_mut()
-            .map(|lane| {
-                lane.results.clear();
+            .filter_map(|lane| {
                 lane.opening = None;
+                if lane.narrow_contracts(query) {
+                    return None;
+                }
+                lane.results.clear();
                 lane.failure = None;
                 lane.pending = Some(PendingSymbolSearch {
                     id: request_id,
                     query: query.to_string(),
                     lane: SymbolSearchLane::Query,
                 });
-                SymbolSearchRequest {
+                Some(SymbolSearchRequest {
                     provider: lane.provider,
                     request_id,
                     query: query.to_string(),
                     lane: SymbolSearchLane::Query,
                     exchange,
-                }
+                })
             })
             .collect())
     }

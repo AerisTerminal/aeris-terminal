@@ -5641,9 +5641,13 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
             cx.notify();
             return false;
         };
-        let mut dispatched = false;
+        let narrowed = self.symbol_entry.browser().has_results();
+        let mut dispatched = narrowed;
         for request in requests {
             dispatched |= self.dispatch_symbol_search(request, cx);
+        }
+        if narrowed {
+            self.sync_symbol_results(cx);
         }
         cx.notify();
         dispatched
@@ -5888,6 +5892,10 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
         {
             symbol_browser::BrowseCache::record(provider.id(), instruments, cx);
         }
+        self.sync_symbol_results(cx);
+    }
+
+    fn sync_symbol_results(&mut self, cx: &mut Context<Self>) {
         cx.emit(PaneNoticeEvent::Clear(notification_center::NoticeKey {
             scope: cx.entity_id().as_u64(),
             kind: "symbol_search",

@@ -191,6 +191,31 @@ fn finish_other_lanes(browser: &mut SymbolBrowser, rest: &[SymbolSearchRequest])
 }
 
 #[test]
+fn narrowing_a_confirmed_futures_search_keeps_the_contract_selectable() {
+    let mut browser = single();
+    let root = begin(&mut browser, "NQ");
+    assert!(browser.apply_results(
+        RITHMIC,
+        root.request_id,
+        vec![
+            contract("NQZ6", "NQ", "20261218"),
+            contract("NQH7", "NQ", "20270319"),
+            contract("NQH8", "NQ", "20280317"),
+        ]
+    ));
+    assert_eq!(browser.begin_search("nqh").expect("month prefix"), []);
+    assert_eq!(labels(&browser), ["NQH7", "NQH8"]);
+    assert_eq!(browser.begin_search("NQH7").expect("contract"), []);
+    assert_eq!(labels(&browser), ["NQH7"]);
+    let selected = browser.select(search_result(0)).expect("select contract");
+    assert_eq!(selected.search_generation, root.request_id);
+    assert_eq!(selected.instrument.symbol, "NQH7");
+    let backspace = begin(&mut browser, "NQH");
+    assert_ne!(backspace.request_id, root.request_id);
+    assert!(!browser.has_results());
+}
+
+#[test]
 fn symbol_browser_fences_stale_searches_and_selections() {
     let mut browser = single();
     let first = begin(&mut browser, " ES ");
