@@ -2696,7 +2696,7 @@ mod tests {
                     .expect("fixture stream is used once"),
             );
             abort
-                .register(Arc::clone(&stream))
+                .register(&stream)
                 .expect("register active fixture socket");
             stream
                 .set_read_timeout(Some(Duration::from_millis(100)))
