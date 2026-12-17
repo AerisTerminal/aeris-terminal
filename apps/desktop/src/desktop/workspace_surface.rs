@@ -1417,8 +1417,10 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
-    pub(super) fn instrument_entries(&self, _cx: &App) -> Vec<InstrumentMenuEntry> {
-        self.symbol_entry.browser().menu_entries()
+    pub(super) fn instrument_entries(&self, cx: &App) -> Vec<InstrumentMenuEntry> {
+        self.symbol_entry
+            .browser()
+            .menu_entries(cx.try_global::<symbol_browser::BrowseCache>())
     }
 
     /// Selects an instrument row, or opens a product row's nearest-expiry contract once its
@@ -5586,7 +5588,7 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
     }
 
     /// Derive normal menu status from accepted browser and chart state, not a second string.
-    pub(super) fn symbol_selector_status(&self) -> String {
+    pub(super) fn symbol_selector_status(&self, cx: &App) -> String {
         if self.market_state.symbol_selection_pending {
             return tr!(workspace::SELECTING_MARKET).into();
         }
@@ -5602,6 +5604,15 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
             }
             SymbolBrowserStatus::Listed(SymbolListingSummary::Markets(count)) => {
                 return tr_count!(workspace::MATCHING_MARKETS, count);
+            }
+            SymbolBrowserStatus::NoMatches | SymbolBrowserStatus::Idle
+                if cx
+                    .try_global::<symbol_browser::BrowseCache>()
+                    .is_some_and(|cache| {
+                        self.symbol_entry.browser().shows_browse_preview(cache)
+                    }) =>
+            {
+                return tr!(workspace::CATALOG_UNAVAILABLE).into();
             }
             SymbolBrowserStatus::NoMatches => return tr!(workspace::NO_MARKETS_FOUND).into(),
             SymbolBrowserStatus::Idle => {}
@@ -5860,13 +5871,22 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
         result: ProviderInstrumentSearchResult,
         cx: &mut Context<Self>,
     ) {
-        let accepted = usize_generation(result.search_generation).is_some_and(|generation| {
-            self.symbol_entry
-                .browser_mut()
-                .apply_results(provider, generation, result.instruments)
-        });
-        if !accepted {
+        let Some(generation) = usize_generation(result.search_generation) else {
             return;
+        };
+        if !self
+            .symbol_entry
+            .browser_mut()
+            .apply_results(provider, generation, result.instruments)
+        {
+            return;
+        }
+        if let Some(instruments) = self
+            .symbol_entry
+            .browser()
+            .confirmed_browse(provider, generation)
+        {
+            symbol_browser::BrowseCache::record(provider.id(), instruments, cx);
         }
         cx.emit(PaneNoticeEvent::Clear(notification_center::NoticeKey {
             scope: cx.entity_id().as_u64(),

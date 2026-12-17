@@ -5649,6 +5649,7 @@ mod workspace_tabs;
 mod layout_tabs;
 
 struct ConfiguredDesktop {
+    public_crypto_browse: symbol_browser::BrowseCache,
     workspace_panes: Vec<engine_market_worker::WorkspaceMarketPane>,
     restored_workspace: WorkspaceState,
     workspace_factory: engine_market_worker::WorkspaceMarketFactory,
@@ -5712,6 +5713,7 @@ fn configured_market_workers(
         lifecycle.workspace.chart_chrome.as_ref(),
     );
     Ok(Some(ConfiguredDesktop {
+        public_crypto_browse: symbol_browser::BrowseCache::open(services.persistence.data_root()),
         workspace_panes: group.initial,
         restored_workspace: lifecycle.workspace,
         workspace_factory: group.factory,
@@ -6130,6 +6132,7 @@ fn prepare_application(initial_theme: &AerisTheme, cx: &mut App) {
 /// Opens the authenticated workspace.
 /// Startup I/O has completed on a background worker before entering GPUI.
 fn mount_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle, cx: &mut App) {
+    cx.set_global(configured.public_crypto_browse);
     let chart_chrome = configured.chart_chrome;
     let restored_theme = chart_chrome.theme();
     cx.set_global(base_theme(&restored_theme));

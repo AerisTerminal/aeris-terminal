@@ -5277,7 +5277,7 @@ fn reject_search_on_full_queue(harness: &PaneHarness, cx: &mut VisualTestContext
     cx.read(|cx| {
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(
-            harness.pane.read(cx).symbol_selector_status(),
+            harness.pane.read(cx).symbol_selector_status(cx),
             "No markets found",
             "a full command queue fails the search instead of queueing it; only the notice reports it"
         );
@@ -5349,7 +5349,7 @@ fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mu
     cx.read(|cx| {
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(
-            harness.pane.read(cx).symbol_selector_status(),
+            harness.pane.read(cx).symbol_selector_status(cx),
             "No markets found"
         );
         assert_eq!(toaster.notices(), []);
@@ -5467,7 +5467,7 @@ fn choose_front_month(
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label, "NQ");
         assert_eq!(
-            pane.symbol_selector_status(),
+            pane.symbol_selector_status(cx),
             "1 product · choose one for its front month"
         );
         pane.chrome.set_selection(0);
@@ -5674,7 +5674,10 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
             "no provider headers, only the answer so far"
         );
         assert_eq!(entries[0].label, "BTC-USDC");
-        assert_eq!(pane.symbol_selector_status(), "Searching provider markets");
+        assert_eq!(
+            pane.symbol_selector_status(cx),
+            "Searching provider markets"
+        );
     });
 
     verify_exchange_scope(&harness, commands, cx);
@@ -5898,7 +5901,7 @@ fn rejected_catalog_requests(
     commands: &mpsc::Receiver<MarketWorkerCommand>,
     cx: &mut VisualTestContext,
 ) -> ProviderId {
-    let provider = harness.pane.update(cx, |pane, _| {
+    let provider = harness.pane.update(cx, |pane, cx| {
         let request = chart_provider_search(pane, "BTC");
         assert!(pane.symbol_entry.browser_mut().apply_results(
             request.provider,
@@ -5911,7 +5914,7 @@ fn rejected_catalog_requests(
             }],
         ));
         assert_eq!(
-            pane.symbol_selector_status(),
+            pane.symbol_selector_status(cx),
             "1 matching markets · search to find more"
         );
         request.provider
@@ -5923,7 +5926,7 @@ fn rejected_catalog_requests(
                 SymbolSelectionTarget::Chart,
                 cx,
             ));
-            assert_eq!(pane.symbol_selector_status(), "Selecting market");
+            assert_eq!(pane.symbol_selector_status(cx), "Selecting market");
         });
         let MarketWorkerCommand::SelectCatalog(request) =
             commands.try_recv().expect("selection dispatched")

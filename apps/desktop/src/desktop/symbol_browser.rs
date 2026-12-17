@@ -11,6 +11,9 @@ use aeris_localization::{panels, tr};
 use aeris_market_runtime::{ProviderInstrumentKind, ProviderInstrumentSummary};
 use std::num::NonZeroUsize;
 
+mod browse_cache;
+pub(super) use browse_cache::BrowseCache;
+
 pub(crate) const MAXIMUM_SYMBOL_QUERY_BYTES: usize = 64;
 pub(crate) const MAXIMUM_SYMBOL_RESULTS: usize = 256;
 /// Exchanges remembered per provider for the scope menu.
@@ -823,11 +826,58 @@ impl SymbolBrowser {
         }
     }
 
-    /// The menu rows: every lane's rows in the fixed provider order.
-    pub(crate) fn menu_entries(&self) -> Vec<InstrumentMenuEntry> {
+    pub(super) fn confirmed_browse(
+        &self,
+        provider: ProviderId,
+        request_id: NonZeroUsize,
+    ) -> Option<&[ProviderInstrumentSummary]> {
+        let lane = self.lanes.iter().find(|lane| lane.provider == provider)?;
+        (self.scope.exchange().is_none()
+            && lane.completed_search_id == Some(request_id)
+            && lane.completed_query.as_deref() == Some(""))
+        .then_some(&lane.results)
+    }
+
+    fn browse_preview<'a>(&self, lane: &ProviderLane, cache: &'a BrowseCache) -> &'a [String] {
+        if self.query.as_deref() == Some("")
+            && self.scope.exchange().is_none()
+            && lane.results.is_empty()
+            && (lane.query_pending() || lane.failure.is_some())
+        {
+            cache.rows(lane.provider.id())
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn shows_browse_preview(&self, cache: &BrowseCache) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| !self.browse_preview(lane, cache).is_empty())
+    }
+
+    /// Preserve provider order. Preview rows never enter the results or selection state.
+    pub(super) fn menu_entries(&self, cache: Option<&BrowseCache>) -> Vec<InstrumentMenuEntry> {
         let mut entries = Vec::new();
         for lane in &self.lanes {
             lane.push_entries(&mut entries, self.selected.as_ref());
+            if let Some(cache) = cache {
+                let detail = if lane.query_pending() {
+                    tr!(panels::CONTEXT_STATUS_PENDING)
+                } else {
+                    tr!(panels::CONTEXT_STATUS_UNAVAILABLE)
+                };
+                entries.extend(self.browse_preview(lane, cache).iter().map(|label| {
+                    InstrumentMenuEntry {
+                        provider: lane.provider,
+                        label: label.clone(),
+                        description: None,
+                        detail: Some(detail.to_string()),
+                        checked: false,
+                        action: InstrumentMenuAction::Inert,
+                    }
+                }));
+            }
         }
         entries
     }
