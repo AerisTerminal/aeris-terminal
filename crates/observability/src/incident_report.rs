@@ -10,18 +10,20 @@ use std::{
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 /// Maximum queued runtime incidents waiting for the background uploader.
 pub const INCIDENT_CHANNEL_CAPACITY: usize = 32;
 const MAXIMUM_PROVIDER_BYTES: usize = 64;
 const MAXIMUM_DETAIL_BYTES: usize = 256;
+const LOCAL_RECOVERY_MARKER: &str = "feed_recovery_succeeded";
 
 /// Coarse category of an automatically reported runtime incident.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticIncidentKind {
     FeedRecovering,
+    FeedRecovered { duration_ms: u64 },
     FeedDisconnected,
     QueueOverflow,
     ProviderRetryExhausted,
@@ -32,6 +34,7 @@ impl DiagnosticIncidentKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FeedRecovering => "feed_recovering",
+            Self::FeedRecovered { .. } => "feed_recovered",
             Self::FeedDisconnected => "feed_disconnected",
             Self::QueueOverflow => "queue_overflow",
             Self::ProviderRetryExhausted => "provider_retry_exhausted",
@@ -119,8 +122,16 @@ pub fn report_incident(
     let _ = sender.try_send(incident);
 }
 
+/// Records measured Rithmic recovery in the local rotating log only.
+pub fn report_local_rithmic_recovery(elapsed: Duration) {
+    crate::diagnostic!(
+        "{LOCAL_RECOVERY_MARKER} provider=rithmic duration_ms={}",
+        elapsed.as_millis()
+    );
+}
+
 /// Reads at most `max_bytes` from the tail of `path`, aligns to a full line
-/// boundary, and applies [`redact_diagnostic_text`].
+/// boundary, strips local recovery measurements, and applies [`redact_diagnostic_text`].
 #[must_use]
 pub fn read_redacted_log_tail(path: &Path, max_bytes: usize) -> String {
     if max_bytes == 0 {
@@ -148,13 +159,18 @@ pub fn read_redacted_log_tail(path: &Path, max_bytes: usize) -> String {
     }
     let lossy = String::from_utf8_lossy(&bytes);
     let aligned = if truncated_head {
-        lossy
-            .split_once('\n')
-            .map_or(lossy.as_ref(), |(_, rest)| rest)
+        lossy.split_once('\n').map_or("", |(_, rest)| rest)
     } else {
         lossy.as_ref()
     };
-    redact_diagnostic_text(aligned)
+    if !aligned.contains(LOCAL_RECOVERY_MARKER) {
+        return redact_diagnostic_text(aligned);
+    }
+    let uploadable: String = aligned
+        .split_inclusive('\n')
+        .filter(|line| !line.contains(LOCAL_RECOVERY_MARKER))
+        .collect();
+    redact_diagnostic_text(&uploadable)
 }
 
 /// Deterministically redacts user home directories, bearer tokens, sensitive
@@ -396,6 +412,20 @@ mod tests {
         assert!(!tail.contains("line-1-old"));
         assert!(!tail.contains("secretuser"));
         assert!(tail.contains("line-3-final-diagnostic"));
+        let local_recovery = "feed_recovery_succeeded provider=rithmic duration_ms=3820";
+        let mixed = format!("{content}{local_recovery}\n");
+        std::fs::write(&path, &mixed).expect("mixed local log");
+        let upload_tail = read_redacted_log_tail(&path, mixed.len());
+        assert!(upload_tail.contains("line-3-final-diagnostic"));
+        assert!(
+            !upload_tail.contains("3820"),
+            "local timing must not be uploaded"
+        );
+        std::fs::write(&path, local_recovery).expect("in-progress local log line");
+        assert!(
+            read_redacted_log_tail(&path, 16).is_empty(),
+            "the clipped marker must not leak its suffix"
+        );
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 

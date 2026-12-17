@@ -230,6 +230,7 @@ impl SeriesLifecycle {
         self.quiet_stall_recoveries = 0;
         if self.history_ready() {
             if self.ingest(bar)? {
+                self.finish_feed_recovery();
                 self.dirty = true;
             }
         } else if self.buffered.len() == LIVE_BUFFER_CAPACITY {
@@ -246,47 +247,11 @@ impl SeriesLifecycle {
     /// extends it. A redelivered update therefore resolves to the identical
     /// bar instead of looking like a new one.
     fn ingest(&mut self, candle: MarketBar) -> Result<bool, String> {
-        let active = self
-            .forming
-            .map(|forming| forming.bar)
-            .or_else(|| self.bars.last().copied());
-        if let (Some(active), Some(duration)) = (active, self.series.period.duration_nanos())
-            && candle.exchange_timestamp_unix_nanos > active.exchange_timestamp_unix_nanos
-            && active.exchange_timestamp_unix_nanos.checked_add(duration)
-                != Some(candle.exchange_timestamp_unix_nanos)
-        {
-            return Err("Provider candle has a time gap".to_string());
-        }
-        let sequence = match &self.forming {
-            Some(forming)
-                if forming.bar.exchange_timestamp_unix_nanos
-                    == candle.exchange_timestamp_unix_nanos =>
-            {
-                forming.bar.source_sequence
-            }
-            Some(forming) => forming
-                .bar
-                .source_sequence
-                .checked_add(1)
-                .ok_or_else(|| "Provider candle sequence overflowed".to_string())?,
-            None => self
-                .bars
-                .last()
-                .map_or(0, |bar| bar.source_sequence)
-                .checked_add(1)
-                .ok_or_else(|| "Provider candle sequence overflowed".to_string())?,
-        };
+        let open = candle.exchange_timestamp_unix_nanos;
         let bar = MarketBar {
-            source_sequence: sequence,
-            exchange_timestamp_seconds: candle
-                .exchange_timestamp_unix_nanos
-                .div_euclid(1_000_000_000),
-            exchange_timestamp_unix_nanos: candle.exchange_timestamp_unix_nanos,
-            open: candle.open,
-            high: candle.high,
-            low: candle.low,
-            close: candle.close,
-            volume: candle.volume,
+            source_sequence: self.canonical_live_sequence(open)?,
+            exchange_timestamp_seconds: open.div_euclid(1_000_000_000),
+            ..candle
         };
         bar.validate().map_err(|error| error.to_string())?;
         let mut forming = self.forming.map(|forming| forming.bar);
@@ -319,6 +284,28 @@ impl SeriesLifecycle {
             observed_live: true,
         };
         Ok(true)
+    }
+
+    fn canonical_live_sequence(&self, open: i64) -> Result<u64, &'static str> {
+        let active = self
+            .forming
+            .map(|forming| forming.bar)
+            .or_else(|| self.bars.last().copied());
+        if let (Some(active), Some(duration)) = (active, self.series.period.duration_nanos())
+            && open > active.exchange_timestamp_unix_nanos
+            && active.exchange_timestamp_unix_nanos.checked_add(duration) != Some(open)
+        {
+            return Err("Provider candle has a time gap");
+        }
+        if let Some(forming) = &self.forming
+            && forming.bar.exchange_timestamp_unix_nanos == open
+        {
+            return Ok(forming.bar.source_sequence);
+        }
+        active
+            .map_or(0, |bar| bar.source_sequence)
+            .checked_add(1)
+            .ok_or("Provider candle sequence overflowed")
     }
 }
 
@@ -1424,43 +1411,17 @@ impl Coordinator<'_> {
             .series
             .candle_iter()
             .filter_map(|(series, live)| {
-                if series.provider_id != provider
-                    || live.generation != generation
-                    || !live.history_ready()
-                    || !live.matches_candle_symbol(&repair.symbol)
-                    || !live
-                        .candle_revisions
-                        .contains(&(open, repair.before.source_sequence))
-                {
+                if series.provider_id != provider || live.generation != generation {
                     return None;
                 }
-                let index = live
-                    .bars
-                    .iter()
-                    .position(|previous| previous.exchange_timestamp_unix_nanos == open)?;
-                let previous = live.bars[index];
-                let bar = MarketBar {
-                    source_sequence: previous.source_sequence,
-                    ..repair.after
-                };
-                let expected = MarketBar {
-                    source_sequence: previous.source_sequence,
-                    ..repair.before
-                };
-                let image = self.engine.series_segments(series)?;
-                let canonical = image
-                    .get(image.partition_point(|bar| bar.exchange_timestamp_unix_nanos < open));
-                (bar != previous && expected == previous && canonical == Some(previous)).then(
-                    || {
-                        (
-                            series.clone(),
-                            index,
-                            live.price_scale,
-                            live.quantity_scale,
-                            bar,
-                        )
-                    },
-                )
+                let (index, bar) = self.closed_candle_repair_candidate(series, live, repair)?;
+                Some((
+                    series.clone(),
+                    index,
+                    live.price_scale,
+                    live.quantity_scale,
+                    bar,
+                ))
             })
             .collect::<Vec<_>>();
         for (series, index, price_scale, quantity_scale, bar) in candidates {
@@ -1487,6 +1448,41 @@ impl Coordinator<'_> {
                 self.publish_live_study_change(&series, open);
             }
         }
+    }
+
+    fn closed_candle_repair_candidate(
+        &self,
+        series: &BarSeriesKey,
+        live: &SeriesLifecycle,
+        repair: &super::provider_event::ProviderCandleRepair,
+    ) -> Option<(usize, MarketBar)> {
+        let open = repair.before.exchange_timestamp_unix_nanos;
+        if !live.history_ready()
+            || !live.matches_candle_symbol(&repair.symbol)
+            || !live
+                .candle_revisions
+                .contains(&(open, repair.before.source_sequence))
+        {
+            return None;
+        }
+        let index = live
+            .bars
+            .iter()
+            .position(|previous| previous.exchange_timestamp_unix_nanos == open)?;
+        let previous = live.bars[index];
+        let bar = MarketBar {
+            source_sequence: previous.source_sequence,
+            ..repair.after
+        };
+        let expected = MarketBar {
+            source_sequence: previous.source_sequence,
+            ..repair.before
+        };
+        let image = self.engine.series_segments(series)?;
+        let canonical =
+            image.get(image.partition_point(|bar| bar.exchange_timestamp_unix_nanos < open));
+        (bar != previous && expected == previous && canonical == Some(previous))
+            .then_some((index, bar))
     }
 
     fn disconnect_trade_series(

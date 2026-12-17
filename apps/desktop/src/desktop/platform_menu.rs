@@ -2,9 +2,7 @@
 //! application-level section in a single panel: account (profile, plan, sign-in actions and a
 //! newer version's restart or download), Theme with Light and Dark tabs and a chip per palette
 //! preset, the frameless mode and drawing toolbar switches, Language, the keyboard shortcuts and
-//! market recording rows, and
-//! About with version, system, validation mode, provider notices while its session is held, and
-//! updates.
+//! market recording rows, and About with version, system, validation mode, and updates.
 
 use aeris_observability::diagnostic;
 use std::rc::Rc;
@@ -34,9 +32,6 @@ const LANGUAGE_SECTION_HEIGHT: f32 = SETTING_ROW_HEIGHT;
 const ABOUT_BRAND_HEIGHT: f32 = 40.0;
 const ABOUT_DETAIL_HEIGHT: f32 = 26.0;
 const ABOUT_UPDATE_HEIGHT: f32 = 44.0;
-/// Room for the four provider notices at the menu width; the block scrolls
-/// rather than clipping if a font fallback wraps them onto more lines.
-const ABOUT_NOTICES_HEIGHT: f32 = 200.0;
 const THEME_MODES: [ThemeMode; 2] = [ThemeMode::Light, ThemeMode::Dark];
 
 type ThemeSelect = Rc<dyn Fn(AerisTheme, &mut Window, &mut App)>;
@@ -203,9 +198,6 @@ pub(super) struct PlatformMenuContent<'a> {
     pub(super) drawing_toolbar_visible: bool,
     pub(super) language: LanguagePreference,
     pub(super) language_menu_open: bool,
-    /// Notices appear under About only while their provider's session is held.
-    pub(super) attribution: Option<aeris_market_runtime::ProviderAttribution>,
-    pub(super) now_unix_seconds: i64,
 }
 
 /// The platform menu anchored under the avatar's click point. Every section
@@ -227,7 +219,6 @@ pub(super) fn platform_menu_layer(
         actions: actions.len(),
         error: account.error.is_some(),
         about_details: details.len(),
-        attribution: content.attribution,
     };
     let (origin, animation_origin) = menu_position(layout, anchor, viewport, theme);
     let select_theme = theme_callback(terminal);
@@ -270,8 +261,6 @@ pub(super) fn platform_menu_layer(
         .separator()
         .child(about_section(
             details,
-            content.attribution,
-            content.now_unix_seconds,
             &about_update_view(content.update, content.download_offer, theme),
             &run_update,
             theme,
@@ -363,7 +352,6 @@ struct PlatformMenuLayout {
     actions: usize,
     error: bool,
     about_details: usize,
-    attribution: Option<aeris_market_runtime::ProviderAttribution>,
 }
 
 impl PlatformMenuLayout {
@@ -401,23 +389,14 @@ impl PlatformMenuLayout {
             + separator
             + 2.0 * CHART_CONTEXT_MENU_ROW_HEIGHT
             + separator
-            + about_section_height(self.about_details, self.attribution)
+            + about_section_height(self.about_details)
     }
 }
 
-fn about_section_height(
-    details: usize,
-    attribution: Option<aeris_market_runtime::ProviderAttribution>,
-) -> f32 {
-    let notices = if attribution.is_some() {
-        ABOUT_NOTICES_HEIGHT
-    } else {
-        0.0
-    };
+fn about_section_height(details: usize) -> f32 {
     SECTION_TITLE_HEIGHT
         + ABOUT_BRAND_HEIGHT
         + details.to_f32().unwrap_or_default() * ABOUT_DETAIL_HEIGHT
-        + notices
         + ABOUT_UPDATE_HEIGHT
         + SECTION_BOTTOM_PADDING
 }
@@ -947,14 +926,12 @@ fn about_details(
 
 fn about_section(
     details: Vec<(&'static str, String)>,
-    attribution: Option<aeris_market_runtime::ProviderAttribution>,
-    now_unix_seconds: i64,
     update: &UpdateView,
     on_update: &UpdateActivate,
     theme: &AerisTheme,
 ) -> Div {
     let colors = theme.colors;
-    let height = about_section_height(details.len(), attribution);
+    let height = about_section_height(details.len());
     section()
         .h(px(height))
         .pb(px(SECTION_BOTTOM_PADDING))
@@ -982,13 +959,6 @@ fn about_section(
                         .child(value),
                 )
         }))
-        .when_some(attribution, |about, attribution| {
-            about.child(provider_notices(
-                attribution,
-                utc_year(now_unix_seconds),
-                theme,
-            ))
-        })
         .child(update_row(update, on_update, theme))
 }
 fn about_brand(theme: &AerisTheme) -> Div {
@@ -1021,70 +991,6 @@ fn about_brand(theme: &AerisTheme) -> Div {
                         )),
                 ),
         )
-}
-
-fn provider_notice_texts(
-    attribution: aeris_market_runtime::ProviderAttribution,
-    year: i64,
-) -> Vec<String> {
-    attribution
-        .notices
-        .iter()
-        .map(|notice| notice.replace("{year}", &year.to_string()))
-        .collect()
-}
-
-fn provider_notices(
-    attribution: aeris_market_runtime::ProviderAttribution,
-    year: i64,
-    theme: &AerisTheme,
-) -> impl IntoElement {
-    let muted = gpui_color(theme.colors.text_tertiary);
-    div()
-        .id("about_provider_notices")
-        .h(px(ABOUT_NOTICES_HEIGHT))
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap_1()
-        .py_1()
-        .overflow_y_scroll()
-        .text_xs()
-        .text_color(muted)
-        .children(
-            provider_notice_texts(attribution, year)
-                .into_iter()
-                .map(|notice| div().flex_none().child(notice)),
-        )
-        .child(
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .items_start()
-                .children(
-                    assets::AttributionMark::for_key(attribution.powered_by_mark_key).map(|mark| {
-                        super::terminal_chrome::AttributionMarkImage {
-                            mark,
-                            mode: theme.mode,
-                        }
-                    }),
-                )
-                .child(attribution.powered_by_notice),
-        )
-}
-
-/// Gregorian year of a Unix timestamp (Hinnant's days-to-civil algorithm).
-fn utc_year(unix_seconds: i64) -> i64 {
-    let days = unix_seconds.div_euclid(86_400) + 719_468;
-    let era = days.div_euclid(146_097);
-    let day_of_era = days.rem_euclid(146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let year = year_of_era + era * 400;
-    if month_index >= 10 { year + 1 } else { year }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1270,26 +1176,11 @@ mod tests {
                 .child(
                     about_section(
                         about_details(&account, None),
-                        None,
-                        1_780_000_000,
                         &about_update_view(None, None, &theme),
                         &ignore_update,
                         &theme,
                     )
                     .debug_selector(|| "about_section".into()),
-                )
-                .child(
-                    about_section(
-                        about_details(&account, None),
-                        aeris_market_providers::built_in_provider_presentations()
-                            .iter()
-                            .find_map(|p| p.attribution),
-                        1_780_000_000,
-                        &about_update_view(None, None, &theme),
-                        &ignore_update,
-                        &theme,
-                    )
-                    .debug_selector(|| "about_section_attributed".into()),
                 )
         }
     }
@@ -1305,27 +1196,9 @@ mod tests {
             let theme_bounds = cx.debug_bounds("theme_section").expect("theme section");
             let window_bounds = cx.debug_bounds("window_section").expect("window section");
             let about_bounds = cx.debug_bounds("about_section").expect("about section");
-            let attributed_bounds = cx
-                .debug_bounds("about_section_attributed")
-                .expect("about section with provider notices");
-            let attributed = aeris_market_providers::built_in_provider_presentations()
-                .iter()
-                .find_map(|p| p.attribution);
             assert_eq!(theme_bounds.size.height, px(THEME_SECTION_HEIGHT));
             assert_eq!(window_bounds.size.height, px(WINDOW_SECTION_HEIGHT));
-            assert_eq!(about_bounds.size.height, px(about_section_height(2, None)));
-            assert_eq!(
-                attributed_bounds.size.height,
-                px(about_section_height(2, attributed))
-            );
-            assert!(
-                (about_section_height(2, attributed)
-                    - about_section_height(2, None)
-                    - ABOUT_NOTICES_HEIGHT)
-                    .abs()
-                    < f32::EPSILON,
-                "without a held provider session the notices take no room"
-            );
+            assert_eq!(about_bounds.size.height, px(about_section_height(2)));
         }
     }
 
@@ -1347,15 +1220,11 @@ mod tests {
     fn layout_height_counts_every_section_and_separator() {
         // The panel's inset plus border on both edges.
         let panel_chrome = 9.0;
-        let attributed = aeris_market_providers::built_in_provider_presentations()
-            .iter()
-            .find_map(|p| p.attribution);
         let development = PlatformMenuLayout {
             identity: false,
             actions: 0,
             error: false,
             about_details: 2,
-            attribution: None,
         };
         let expected = panel_chrome
             + THEME_SECTION_HEIGHT
@@ -1363,14 +1232,13 @@ mod tests {
             + LANGUAGE_SECTION_HEIGHT
             + 2.0 * CHART_CONTEXT_MENU_ROW_HEIGHT
             + 2.0 * CHART_CONTEXT_MENU_SEPARATOR_HEIGHT
-            + about_section_height(2, None);
+            + about_section_height(2);
         assert!((development.height(panel_chrome) - expected).abs() < f32::EPSILON);
         let signed_in = PlatformMenuLayout {
             identity: true,
             actions: 2,
             error: true,
             about_details: 1,
-            attribution: attributed,
         };
         let expected = panel_chrome
             + IDENTITY_HEIGHT
@@ -1379,35 +1247,9 @@ mod tests {
             + THEME_SECTION_HEIGHT
             + WINDOW_SECTION_HEIGHT
             + LANGUAGE_SECTION_HEIGHT
-            + about_section_height(1, attributed)
+            + about_section_height(1)
             + 4.0 * CHART_CONTEXT_MENU_SEPARATOR_HEIGHT;
         assert!((signed_in.height(panel_chrome) - expected).abs() < f32::EPSILON);
-    }
-
-    #[test]
-    fn utc_year_handles_year_boundaries_and_leap_days() {
-        assert_eq!(utc_year(0), 1970);
-        assert_eq!(utc_year(951_782_400), 2000); // 2000-02-29
-        assert_eq!(utc_year(1_798_761_599), 2026); // 2026-12-31T23:59:59Z
-        assert_eq!(utc_year(1_798_761_600), 2027); // 2027-01-01T00:00:00Z
-        assert_eq!(utc_year(-1), 1969);
-    }
-
-    #[test]
-    fn provider_notices_carry_the_requested_year_and_owners() {
-        let attribution = aeris_market_providers::built_in_provider_presentations()
-            .iter()
-            .find_map(|p| p.attribution)
-            .expect("find map");
-        let notices = provider_notice_texts(attribution, 2026);
-        assert!(notices[0].contains("R | Protocol API™") && notices[0].contains("© 2026"));
-        assert!(notices[1].starts_with("Trading Platform by Rithmic™ is a trademark"));
-        assert!(notices[2].contains("OMNE™") && notices[2].contains("© 2026"));
-        assert!(
-            attribution
-                .powered_by_notice
-                .contains("Omnesys Technologies, Inc.")
-        );
     }
 
     #[test]

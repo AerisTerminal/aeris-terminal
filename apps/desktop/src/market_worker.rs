@@ -9,6 +9,7 @@ use aeris_market_data::ChartInterval;
 use aeris_market_runtime::study::{NativeStudyRegistration, StudyInstanceId};
 use aeris_market_runtime::{
     MarketConsumerResourceClass as ConsumerResourceClass, MarketPriceAlert, MarketRuntimeEvent,
+    SelectionError,
 };
 use aeris_market_runtime::{
     ScanProviderMarkets, ScreenProviderMarkets, SearchProviderInstruments, SelectProviderInstrument,
@@ -207,7 +208,7 @@ pub enum LocalCommandOutcome {
     CatalogSwitch {
         sequence: u64,
         browser_generation: u64,
-        result: Result<(InstallProviderInstrument, ChartInterval), String>,
+        result: Result<(InstallProviderInstrument, ChartInterval), SelectionError>,
     },
     /// Runtime-default fallback reply (e.g. after manually disconnecting a provider).
     DefaultSwitch {
@@ -2303,7 +2304,7 @@ mod tests {
         let catalog = LocalCommandOutcome::CatalogSwitch {
             sequence: 13,
             browser_generation: 17,
-            result: Err("fixture".into()),
+            result: Err(SelectionError::InstrumentUnavailable),
         };
         let engine = LocalCommandOutcome::EngineSelection {
             sequence: 19,

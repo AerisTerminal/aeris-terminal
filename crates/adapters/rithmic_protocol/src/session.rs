@@ -73,13 +73,6 @@ fn record_gateway_systems(gateway: RithmicGateway, systems: Vec<String>, now: In
     );
 }
 
-fn invalidate_gateway_systems(gateway: RithmicGateway) {
-    let mut cache = gateway_discovery_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    cache.remove(&gateway);
-}
-
 #[derive(Clone, Copy)]
 struct PlantLogin<'a> {
     credentials: RithmicCredentials<'a>,
@@ -537,7 +530,7 @@ impl RithmicSession {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if control.is_stopped() {
-                return Err(RithmicSessionError::Transport);
+                return Err(RithmicSessionError::Cancelled);
             }
             let now = Instant::now();
             if !cached_gateway_has_system(credentials.gateway, credentials.system_name, now) {
@@ -559,27 +552,9 @@ impl RithmicSession {
             application,
             plant,
         };
-        let mut result =
-            Self::login_plant_only(endpoint, login, limits, control.clone(), tls_config.clone());
-        // Absorb a single transient gateway handshake EOF (e.g., TLS
-        // unexpected-eof during multi-plant startup) before surfacing
-        // recovery to the UI.
-        if matches!(result, Err(RithmicSessionError::Transport)) && !control.is_stopped() {
-            invalidate_gateway_systems(credentials.gateway);
-            std::thread::sleep(Duration::from_millis(250));
-            if !control.is_stopped() {
-                result = Self::login_plant_only(endpoint, login, limits, control, tls_config);
-            }
-        }
-        if matches!(
-            result,
-            Err(RithmicSessionError::LoginRejected
-                | RithmicSessionError::SystemUnavailable
-                | RithmicSessionError::Transport)
-        ) {
-            invalidate_gateway_systems(credentials.gateway);
-        }
-        result
+        // Once Login may have reached the gateway, only the caller can retire
+        // this attempt and reconnect with its normal backoff.
+        Self::login_plant_only(endpoint, login, limits, control, tls_config)
     }
 
     #[cfg(all(test, rithmic_kit))]

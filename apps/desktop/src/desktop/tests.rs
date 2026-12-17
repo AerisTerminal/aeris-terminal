@@ -20,16 +20,15 @@ use super::{
     clamp_chart_context_menu_origin, clamp_price_axis_menu_origin, clamped_side_panel_width,
     connection_presentation, connectivity_chart_state, counted, current_instrument_menu_index,
     desktop_key_bindings, durable_workspace_viewport, first_selectable_instrument_index,
-    fullscreen_escape_command, gpui_color, instrument_listing_refresh_needed,
-    instrument_row_highlighted, instrument_selector_label, instrument_target_after_close,
-    overlay_height, price_axis_flyout_rows, price_axis_root_rows, project_provider_catalog_event,
-    publication_chart_state, reconciled_bridge_state, stabilized_connection_state,
-    symbol_input_action, symbol_submit_decision, timeframe_flyout_height, timeframe_flyout_offset,
-    timeframe_flyout_row_is_active, timeframe_group_intervals, timeframe_interval_group,
-    timeframe_menu_groups, timeframe_menu_row_label, timeframe_overlay_extent,
-    timeframe_overlay_left, watchlist_arrow_step, watchlist_drag_destination,
-    watchlist_drag_translation, watchlist_step, window_move_gesture_transition,
-    workspace_maximize_transition, workspace_split_ratio,
+    fullscreen_escape_command, gpui_color, instrument_row_highlighted, instrument_selector_label,
+    instrument_target_after_close, overlay_height, price_axis_flyout_rows, price_axis_root_rows,
+    project_provider_catalog_event, publication_chart_state, reconciled_bridge_state,
+    stabilized_connection_state, symbol_input_action, symbol_submit_decision,
+    timeframe_flyout_height, timeframe_flyout_offset, timeframe_flyout_row_is_active,
+    timeframe_group_intervals, timeframe_interval_group, timeframe_menu_groups,
+    timeframe_menu_row_label, timeframe_overlay_extent, timeframe_overlay_left,
+    watchlist_arrow_step, watchlist_drag_destination, watchlist_drag_translation, watchlist_step,
+    window_move_gesture_transition, workspace_maximize_transition, workspace_split_ratio,
 };
 #[cfg(feature = "diagnostics")]
 use super::{FOREGROUND_INTERACTION_SAMPLE_CAPACITY, ForegroundInteractionDiagnostics};
@@ -163,17 +162,14 @@ const fn catalog_rejection_order_bookain(
 }
 
 #[test]
-fn instrument_menu_requests_a_listing_only_when_idle_and_not_already_shown() {
+fn instrument_menu_reuses_only_matching_pending_or_listed_queries() {
     let provider = ProviderId("rithmic");
     let mut browser = SymbolBrowser::new(SymbolSearchScope::Provider(provider.id()));
     let startup = browser
         .begin_search("")
         .expect("listing validates")
         .remove(0);
-    assert!(
-        !instrument_listing_refresh_needed(&browser, false, ""),
-        "startup search is already pending"
-    );
+    assert_eq!(browser.reopen("").expect("same listing"), []);
 
     let result = ProviderInstrumentSummary {
         kind: ProviderInstrumentKind::Instrument,
@@ -187,30 +183,17 @@ fn instrument_menu_requests_a_listing_only_when_idle_and_not_already_shown() {
         asset_class: None,
     };
     assert!(browser.apply_results(provider, startup.request_id, vec![result]));
-    assert!(
-        !instrument_listing_refresh_needed(&browser, false, ""),
-        "populated listing needs no refresh"
-    );
-    assert!(
-        instrument_listing_refresh_needed(&browser, false, "ETH"),
-        "a listing for another query is searched again"
-    );
+    assert_eq!(browser.reopen("").expect("same listing"), []);
 
     let selection = browser
         .select(InstrumentMenuSelection::SearchResult { provider, index: 0 })
         .expect("catalog result is selectable");
-    assert!(
-        !instrument_listing_refresh_needed(&browser, true, ""),
-        "in-flight selection defers the refresh"
-    );
+
     assert!(browser.confirm_selection(selection.generation));
     assert!(browser.consume_completed_search(provider, selection.search_generation));
-    assert!(
-        instrument_listing_refresh_needed(&browser, false, ""),
-        "consumed selection authorization reopens as a fresh listing"
-    );
+
     let refreshed = browser
-        .begin_search("")
+        .reopen("")
         .expect("runtime provider catalog permits a fresh empty listing query")
         .remove(0);
     assert_eq!(refreshed.query, "");
@@ -218,10 +201,9 @@ fn instrument_menu_requests_a_listing_only_when_idle_and_not_already_shown() {
     assert!(browser.reject_search(provider, refreshed.request_id, SymbolSearchFailure::Failed));
 
     browser.begin_search("ETH").expect("typed query validates");
-    assert!(
-        !instrument_listing_refresh_needed(&browser, false, ""),
-        "a pending typed query outranks the listing"
-    );
+    let reopened = browser.reopen("").expect("clear stale query");
+    assert_eq!(reopened.len(), 1);
+    assert_eq!(reopened[0].query, "");
 }
 
 #[test]

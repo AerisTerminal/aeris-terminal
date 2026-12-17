@@ -20,6 +20,7 @@ pub use feed_diagnostics::{
 pub use incident_report::{
     DiagnosticIncident, DiagnosticIncidentKind, INCIDENT_CHANNEL_CAPACITY, IncidentSinkGuard,
     install_incident_sink, read_redacted_log_tail, redact_diagnostic_text, report_incident,
+    report_local_rithmic_recovery,
 };
 pub use overhead::{
     DiagnosticsBenchmarkArm, DiagnosticsBenchmarkContext, DiagnosticsOverheadAssessment,

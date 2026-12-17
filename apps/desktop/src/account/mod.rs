@@ -2542,7 +2542,13 @@ mod tests {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
 
-        let session = DesktopAccount::spawn_with(inert_engine).expect("isolated session spawns");
+        // Keep the startup status reply from overwriting the timeout under test.
+        let (_release_startup, startup_gate) = std::sync::mpsc::channel::<()>();
+        let session = DesktopAccount::spawn_with(move |request| {
+            let _released = startup_gate.recv();
+            inert_engine(request)
+        })
+        .expect("isolated session spawns");
         session.shared.pending.store(true, Ordering::Release);
         *session
             .shared

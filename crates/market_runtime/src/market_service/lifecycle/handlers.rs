@@ -217,6 +217,7 @@ impl Coordinator<'_> {
             .iter_mut()
             .filter(|(series, _)| series.provider_id == provider)
             .filter_map(|(series, live)| {
+                live.start_feed_recovery();
                 live.connected = false;
                 if let Some(trade) = live.trade_model_mut() {
                     trade.connected = false;
@@ -279,6 +280,7 @@ impl Coordinator<'_> {
         }
         for (series, live) in self.series.iter_mut() {
             if series.provider_id == provider {
+                live.recovery_started = None;
                 live.connected = false;
                 if let Some(model) = live.trade_model_mut() {
                     model.connected = false;
@@ -629,17 +631,20 @@ impl Coordinator<'_> {
     /// Publishes the forming bar a covering-history seed left on the live
     /// handoff right behind its covering snapshot, so a chart opens on its
     /// current candle even while the live feed is still connecting.
-    pub(in crate::market_service) fn publish_seeded_handoff(&mut self, series: &BarSeriesKey) {
+    pub(in crate::market_service) fn publish_seeded_handoff(
+        &mut self,
+        series: &BarSeriesKey,
+    ) -> bool {
         let Some(publication) = self.series.get_mut(series).and_then(|live| {
             let tails = live.take_handoff_publication()?;
             Some(LivePublication::of(live, tails))
         }) else {
-            return;
+            return true;
         };
-        self.install_live_publication(publication);
+        self.install_live_publication(publication)
     }
 
-    fn install_live_publication(&mut self, publication: LivePublication) {
+    fn install_live_publication(&mut self, publication: LivePublication) -> bool {
         let LivePublication {
             series,
             generation,
@@ -658,9 +663,12 @@ impl Coordinator<'_> {
                 FailureStage::Publication,
                 "Live publication requires covering history",
             );
-        } else if trade_built && let Some(model) = self.series.trade_mut(&series) {
+            return false;
+        }
+        if trade_built && let Some(model) = self.series.trade_mut(&series) {
             model.last_publication_at = self.clock.monotonic();
         }
+        true
     }
 }
 

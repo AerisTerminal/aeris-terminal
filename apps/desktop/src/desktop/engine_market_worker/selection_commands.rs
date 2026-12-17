@@ -8,7 +8,10 @@ use super::{
     send_recovery,
 };
 use aeris_desktop::market_worker::{MarketWorkerSendError, OrderBookDetail};
-use aeris_market_runtime::{InstrumentRef, InstrumentRequest, SelectionRequest};
+use aeris_market_runtime::{
+    InstrumentRef, InstrumentRequest, ProviderCatalogRejectionReason, SelectionError,
+    SelectionRequest,
+};
 use aeris_observability::diagnostic;
 
 pub(super) fn fence_recovery_command(
@@ -293,14 +296,16 @@ fn process_catalog_select(
             },
         )
     });
-    if let Err(error) = dispatch {
+    if dispatch.is_err() {
         endpoint
             .messages
             .send(PaneProjectionEvent::LocalCommandOutcome(
                 LocalCommandOutcome::CatalogSwitch {
                     sequence: request.sequence,
                     browser_generation: request.browser_generation,
-                    result: Err(error),
+                    result: Err(SelectionError::CatalogRejected(
+                        ProviderCatalogRejectionReason::DispatchUnavailable,
+                    )),
                 },
             ))
             .map_err(|send| send.to_string())?;

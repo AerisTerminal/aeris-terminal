@@ -2187,31 +2187,10 @@ impl TerminalApp {
         self.services.updater().map(DesktopUpdater::presentation)
     }
 
-    /// Attribution follows any pane holding the provider's session, including recovery.
-    fn held_provider_attribution(
-        &self,
-        cx: &App,
-    ) -> Option<aeris_market_runtime::ProviderAttribution> {
-        self.tabs
-            .iter()
-            .flat_map(|workspace| &workspace.panes)
-            .find_map(|pane| {
-                let surface = pane.surface.read(cx);
-                terminal_chrome::attribution_for_session(
-                    aeris_market_providers::built_in_provider_presentations(),
-                    surface.provider,
-                    surface
-                        .connection_state
-                        .unwrap_or(FeedConnectionState::Disconnected),
-                )
-            })
-    }
-
     pub(super) fn platform_menu_overlay(
         &self,
         terminal: &Entity<Self>,
         viewport: gpui::Size<Pixels>,
-        cx: &App,
     ) -> Option<AnyElement> {
         let anchor = self.overlays.platform_menu_anchor()?;
         let account = self
@@ -2236,12 +2215,6 @@ impl TerminalApp {
                 drawing_toolbar_visible: self.chrome.preferences().drawing_toolbar.shown(),
                 language: self.chrome.preferences().language,
                 language_menu_open: self.overlays.platform_language_menu_open(),
-                attribution: self.held_provider_attribution(cx),
-                now_unix_seconds: self
-                    .lifecycle
-                    .clock()
-                    .wall_unix_nanos()
-                    .div_euclid(1_000_000_000),
             },
             &self.theme,
         ))

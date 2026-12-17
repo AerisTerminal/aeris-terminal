@@ -134,7 +134,7 @@ fn begin(browser: &mut SymbolBrowser, query: &str) -> SymbolSearchRequest {
 
 fn labels(browser: &SymbolBrowser) -> Vec<String> {
     browser
-        .menu_entries()
+        .menu_entries(None)
         .into_iter()
         .map(|entry| entry.label)
         .collect()
@@ -188,6 +188,56 @@ fn finish_other_lanes(browser: &mut SymbolBrowser, rest: &[SymbolSearchRequest])
     for req in rest {
         assert!(browser.apply_results(req.provider, req.request_id, Vec::new()));
     }
+}
+
+#[test]
+fn reopening_after_selection_restores_only_the_consumed_provider() {
+    let mut browser = SymbolBrowser::new(SymbolSearchScope::All);
+    let requests = browser.begin_search("").expect("listing");
+    let id = |provider| {
+        requests
+            .iter()
+            .find(|q| q.provider == provider)
+            .expect("provider")
+            .request_id
+    };
+    assert!(browser.apply_results(
+        RITHMIC,
+        id(RITHMIC),
+        vec![contract("NQH7", "NQ", "20270319")]
+    ));
+    assert!(browser.apply_results(HYPERLIQUID, id(HYPERLIQUID), vec![market("BTC")]));
+    assert!(browser.consume_completed_search(RITHMIC, id(RITHMIC)));
+    let restored = browser.reopen("").expect("reopen");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].provider, RITHMIC);
+    assert_eq!(labels(&browser), ["BTC-USDC"]);
+    assert_eq!(browser.reopen("").expect("already refreshing"), []);
+}
+
+#[test]
+fn narrowing_a_confirmed_futures_search_keeps_the_contract_selectable() {
+    let mut browser = single();
+    let root = begin(&mut browser, "NQ");
+    assert!(browser.apply_results(
+        RITHMIC,
+        root.request_id,
+        vec![
+            contract("NQZ6", "NQ", "20261218"),
+            contract("NQH7", "NQ", "20270319"),
+            contract("NQH8", "NQ", "20280317"),
+        ]
+    ));
+    assert_eq!(browser.begin_search("nqh").expect("month prefix"), []);
+    assert_eq!(labels(&browser), ["NQH7", "NQH8"]);
+    assert_eq!(browser.begin_search("NQH7").expect("contract"), []);
+    assert_eq!(labels(&browser), ["NQH7"]);
+    let selected = browser.select(search_result(0)).expect("select contract");
+    assert_eq!(selected.search_generation, root.request_id);
+    assert_eq!(selected.instrument.symbol, "NQH7");
+    let backspace = begin(&mut browser, "NQH");
+    assert_ne!(backspace.request_id, root.request_id);
+    assert!(!browser.has_results());
 }
 
 #[test]
@@ -386,10 +436,10 @@ fn all_scope_lists_each_provider_as_it_answers_without_headers() {
     assert_eq!(rithmic.request_id, hyperliquid.request_id);
     assert_eq!(rithmic.exchange, None);
     assert_eq!(browser.status(), SymbolBrowserStatus::Searching);
-    assert_eq!(browser.menu_entries(), Vec::new());
+    assert_eq!(browser.menu_entries(None), Vec::new());
 
     assert!(browser.apply_results(HYPERLIQUID, hyperliquid.request_id, vec![market("BTC")]));
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(entries.len(), 1, "the faster provider's rows show at once");
     assert_eq!(entries[0].label, "BTC-USDC");
     assert_eq!(entries[0].provider, HYPERLIQUID);
@@ -424,7 +474,7 @@ fn all_scope_hides_an_unavailable_provider_and_retries_when_ready() {
         SymbolSearchFailure::Unavailable
     ));
     assert!(browser.apply_results(HYPERLIQUID, hyperliquid.request_id, vec![market("BTC")]));
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].provider, HYPERLIQUID);
 
@@ -441,7 +491,7 @@ fn all_scope_hides_an_unavailable_provider_and_retries_when_ready() {
 
     assert!(browser.apply_results(RITHMIC, retry.request_id, vec![result("BTCZ6")]));
     assert!(browser.retry_lane(RITHMIC).is_none(), "already answered");
-    assert_eq!(browser.menu_entries()[0].provider, RITHMIC);
+    assert_eq!(browser.menu_entries(None)[0].provider, RITHMIC);
 }
 
 #[test]
@@ -450,7 +500,7 @@ fn a_failed_provider_lists_nothing_without_hiding_others() {
     assert!(browser.reject_search(RITHMIC, rithmic.request_id, SymbolSearchFailure::Failed));
     assert!(browser.apply_results(HYPERLIQUID, hyperliquid.request_id, vec![market("BTC")]));
     finish_other_lanes(&mut browser, &rest);
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].provider, HYPERLIQUID);
     assert_eq!(
@@ -565,7 +615,7 @@ fn an_exchange_scope_sends_its_exchange_with_every_search() {
 #[test]
 fn product_listing_rows_open_their_product() {
     let mut browser = listed_browser();
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(entries.len(), 2, "no provider header above the products");
     assert_eq!(entries[1].label, "NQ");
     assert_eq!(entries[1].description.as_deref(), Some("E-mini Nasdaq-100"));
@@ -595,7 +645,10 @@ fn opening_a_product_selects_its_nearest_expiry_contract_once() {
     assert_eq!(search.query, "NQ");
     assert_eq!(search.lane, SymbolSearchLane::ProductContracts);
     assert_eq!(labels(&browser), ["ES", "NQ"], "the listing stays as it is");
-    assert_eq!(browser.menu_entries()[1].detail.as_deref(), Some("Opening"));
+    assert_eq!(
+        browser.menu_entries(None)[1].detail.as_deref(),
+        Some("Opening")
+    );
     assert_eq!(browser.take_opened_product(), None, "still listing");
 
     assert!(browser.apply_results(
@@ -621,7 +674,7 @@ fn opening_a_product_selects_its_nearest_expiry_contract_once() {
     assert_eq!(selection.instrument.exchange, "CME");
     assert_eq!(selection.search_generation, search.request_id);
     assert_eq!(
-        browser.menu_entries()[1].detail.as_deref(),
+        browser.menu_entries(None)[1].detail.as_deref(),
         Some("futures · CME")
     );
 }
@@ -741,7 +794,7 @@ fn typed_contracts_list_flat_with_their_month_and_exchange() {
         ],
     ));
     assert_eq!(labels(&browser), ["NQZ6", "NQH7", "NQZ6", "MNQZ6"]);
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(
         entries[0].description.as_deref(),
         Some("E-mini Nasdaq-100 (Dec 2026)")
@@ -768,7 +821,7 @@ fn instruments_without_a_product_stay_plain() {
     let mut browser = SymbolBrowser::new(SymbolSearchScope::Provider("hyperliquid"));
     let search = browser.begin_search("").expect("listing").remove(0);
     assert!(browser.apply_results(HYPERLIQUID, search.request_id, vec![market("BTC")]));
-    let entries = browser.menu_entries();
+    let entries = browser.menu_entries(None);
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].label, "BTC-USDC");
     assert_eq!(entries[0].description, None);

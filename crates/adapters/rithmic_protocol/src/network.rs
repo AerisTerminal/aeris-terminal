@@ -7,7 +7,7 @@ use std::{
     io::{self, Read, Write},
     net::{Shutdown, SocketAddr, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -42,11 +42,12 @@ pub(crate) fn is_cancellation(error: &io::Error) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct ConnectionAbort {
     aborted: AtomicBool,
-    stream: Mutex<Option<Arc<TcpStream>>>,
+    // Holding a stop handle must not keep a dropped connection alive.
+    stream: Mutex<Weak<TcpStream>>,
 }
 
 impl ConnectionAbort {
-    pub(crate) fn register(&self, stream: Arc<TcpStream>) -> Result<(), RithmicSessionError> {
+    pub(crate) fn register(&self, stream: &Arc<TcpStream>) -> Result<(), RithmicSessionError> {
         if self.aborted.load(Ordering::Acquire) {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(RithmicSessionError::Cancelled);
@@ -59,18 +60,19 @@ impl ConnectionAbort {
             let _ = stream.shutdown(Shutdown::Both);
             return Err(RithmicSessionError::Cancelled);
         }
-        *registered = Some(stream);
+        *registered = Arc::downgrade(stream);
         Ok(())
     }
 
     pub(crate) fn abort(&self) {
         self.aborted.store(true, Ordering::Release);
-        if let Some(stream) = self
-            .stream
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-        {
+        let stream = std::mem::take(
+            &mut *self
+                .stream
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        if let Some(stream) = stream.upgrade() {
             let _ = stream.shutdown(Shutdown::Both);
         }
     }
@@ -95,7 +97,7 @@ pub(crate) fn connect_websocket(
     let connect_deadline = Instant::now() + limits.connect_timeout;
     let mut tcp = connect_tcp(endpoint.host, endpoint.port, connect_deadline, stop)?;
     if let Some(abort) = abort {
-        abort.register(Arc::clone(&tcp.stream))?;
+        abort.register(&tcp.stream)?;
     }
     tcp.set_deadline(Instant::now() + limits.handshake_timeout);
     let websocket_config = WebSocketConfig::default()
@@ -378,6 +380,23 @@ mod tests {
     }
 
     #[test]
+    fn abort_handle_does_not_keep_a_dropped_connection_open() {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("listener");
+        let stream =
+            Arc::new(TcpStream::connect(listener.local_addr().expect("address")).expect("connect"));
+        let (mut peer, _) = listener.accept().expect("peer");
+        peer.set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("bounded read");
+        let abort = ConnectionAbort::default();
+        abort.register(&stream).expect("register");
+        drop(stream);
+        assert_eq!(peer.read(&mut [0]).expect("peer observes EOF"), 0);
+        abort.abort();
+    }
+
+    #[test]
     fn abort_unblocks_a_pending_read_within_the_poll_interval() {
         use std::{
             net::{Ipv4Addr, TcpListener},
@@ -392,9 +411,7 @@ mod tests {
             // The silent peer stays open so only the abort can end the read.
             let (peer, _) = listener.accept().expect("listener accepts");
             let abort = ConnectionAbort::default();
-            abort
-                .register(Arc::clone(&stream))
-                .expect("stream registers");
+            abort.register(&stream).expect("stream registers");
             let mut reader = DeadlineTcpStream {
                 stream,
                 deadline: Instant::now() + Duration::from_secs(30),

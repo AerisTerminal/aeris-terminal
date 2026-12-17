@@ -668,6 +668,14 @@ impl Toaster {
         self.begin_exit(index, path, now);
     }
 
+    fn dismiss_stack(&mut self, stack: ToastStack, now: Instant) {
+        for index in self.live_indices(stack) {
+            self.dismiss(index, ExitPath::Lift, now);
+        }
+        self.sync_timers(now);
+        self.relayout(now);
+    }
+
     /// Retargets every live toast to its place in its stack.
     fn relayout(&mut self, now: Instant) {
         let duration = self.motion_duration(MOVE_DURATION);
@@ -1448,9 +1456,14 @@ pub(super) fn toast_stack<H: ToastHost>(layer: &ToastLayer<'_, H>) -> Option<Any
         price_axis_width,
         plot_width,
         theme,
-        now,
+        ..
     } = *layer;
     let width = stack_width(plot_width);
+    let front = toaster
+        .toasts
+        .iter()
+        .rfind(|toast| toast.stack == stack && toast.is_live())
+        .map(|toast| toast.id);
     // Oldest first, so the newest toast paints on top.
     let cards: Vec<AnyElement> = toaster
         .toasts
@@ -1461,7 +1474,8 @@ pub(super) fn toast_stack<H: ToastHost>(layer: &ToastLayer<'_, H>) -> Option<Any
                 .notice_key
                 .as_ref()
                 .and_then(|key| toaster.notice_action(key));
-            toast_card(host, toast, action, width, theme, now)
+            let close = (front == Some(toast.id)).then(|| stack_close(host.clone(), stack, theme));
+            toast_card(layer, toast, action, close, width)
         })
         .collect();
     if cards.is_empty() {
@@ -1495,14 +1509,32 @@ pub(super) fn toast_stack<H: ToastHost>(layer: &ToastLayer<'_, H>) -> Option<Any
     )
 }
 
+fn stack_close<H: ToastHost>(host: Entity<H>, stack: ToastStack, theme: &AerisTheme) -> AnyElement {
+    div()
+        .flex_none()
+        .debug_selector(|| "toast_close".into())
+        .child(
+            close_button(("toast_close", stack.0.as_u64()), theme, move |_, cx| {
+                host.update(cx, |host, cx| {
+                    host.toaster_mut().dismiss_stack(stack, Instant::now());
+                    cx.notify();
+                });
+            })
+            .aria_label("Dismiss all notifications in this chart"),
+        )
+        .into_any_element()
+}
+
 fn toast_card<H: ToastHost>(
-    host: &Entity<H>,
+    layer: &ToastLayer<'_, H>,
     toast: &Toast,
     action: Option<NoticeAction>,
+    close: Option<AnyElement>,
     stack_width: f32,
-    theme: &AerisTheme,
-    now: Instant,
 ) -> AnyElement {
+    let ToastLayer {
+        host, theme, now, ..
+    } = *layer;
     let frame = toast.frame(now, stack_width);
     let border = f32::from(platform_border_width(theme));
     // A narrower card behind the front one stays centred; its content keeps the full width so
@@ -1558,6 +1590,7 @@ fn toast_card<H: ToastHost>(
                 action.map(|action| toast_action(host, toast, action, theme)),
                 theme,
             )
+            .children(close)
             .absolute()
             .top_0()
             .left(px(-inset))
@@ -2826,6 +2859,28 @@ mod tests {
                 plot_width: None,
             }
         })
+    }
+
+    #[gpui::test]
+    fn close_clears_only_the_current_notification_stack(cx: &mut TestAppContext) {
+        let (view, cx) = harness(cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("toast_close").is_some());
+        view.update(cx, |host, cx| {
+            toast(&mut host.toaster, stack(1), Instant::now());
+            toast(&mut host.toaster, stack(2), Instant::now());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("toast_close").expect("shared close button");
+        cx.simulate_click(close.center(), Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |host, _| {
+            assert_eq!(host.toaster.live_indices(stack(1)), Vec::<usize>::new());
+            assert_eq!(host.toaster.live_indices(stack(2)).len(), 1);
+            assert!(host.toaster.swipe.is_none());
+        });
+        assert!(cx.debug_bounds("toast_close").is_none());
     }
 
     #[gpui::test]

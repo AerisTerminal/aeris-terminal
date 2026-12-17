@@ -3,15 +3,16 @@
 use std::{
     io::Read,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use aeris_crypto_common::{CryptoError, CryptoResult};
 use aeris_market_data::BarPeriod;
 use aeris_platform_runtime::CancellableHttpClient;
+use ureq::http::{StatusCode, header::RETRY_AFTER};
 
 use crate::{
     book::{BinanceDepthSnapshot, decode_depth_snapshot},
@@ -250,13 +251,14 @@ fn spot_bytes(
     path: impl std::fmt::Display,
     config: BinanceHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
-    get_with_agent(agent, &format!("{BINANCE_SPOT_REST_URL}{path}"), config).or_else(|_| {
-        get_with_agent(
+    match request_bytes(agent, &format!("{BINANCE_SPOT_REST_URL}{path}"), config) {
+        Err(HttpFailure::Other(_)) => get_with_agent(
             agent,
             &format!("{BINANCE_SPOT_FALLBACK_REST_URL}{path}"),
             config,
-        )
-    })
+        ),
+        result => result.map_err(HttpFailure::into_crypto),
+    }
 }
 
 /// Fetches the combined Binance USDT-M Perpetual + Spot catalog with 24h volume ranking.
@@ -330,27 +332,148 @@ pub fn fetch_catalog(config: BinanceHttpConfig) -> CryptoResult<BinanceCatalog> 
     Ok(BinanceCatalog::from_instruments(instruments))
 }
 
+/// Every Binance HTTP caller in this process shares one egress cooldown.
+/// Requests already admitted can complete; no new request waits on the socket.
+static COOLDOWN: Mutex<Option<RateLimit>> = Mutex::new(None);
+
+#[derive(Clone, Copy)]
+struct RateLimit {
+    status: StatusCode,
+    /// An unrepresentably large server delay must not shorten the cooldown.
+    until: Option<Instant>,
+}
+
+#[derive(Debug)]
+enum HttpFailure {
+    RateLimited {
+        status: StatusCode,
+        remaining: Option<Duration>,
+    },
+    Other(CryptoError),
+}
+
+impl HttpFailure {
+    fn into_crypto(self) -> CryptoError {
+        match self {
+            Self::RateLimited {
+                status,
+                remaining: Some(remaining),
+            } => {
+                let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+                CryptoError::Transport(format!(
+                    "binance REST cooldown (HTTP {}); retry in {secs}s",
+                    status.as_u16(),
+                ))
+            }
+            Self::RateLimited {
+                status,
+                remaining: None,
+            } => CryptoError::Transport(format!(
+                "binance REST cooldown (HTTP {}); provider delay exceeds the local clock range",
+                status.as_u16(),
+            )),
+            Self::Other(error) => error,
+        }
+    }
+}
+
+impl RateLimit {
+    fn active(self, now: Instant) -> Option<HttpFailure> {
+        let remaining = self.until.map(|until| until.saturating_duration_since(now));
+        if remaining.is_some_and(|remaining| remaining.is_zero()) {
+            return None;
+        }
+        Some(HttpFailure::RateLimited {
+            status: self.status,
+            remaining,
+        })
+    }
+}
+
+fn note_rate_limit(status: StatusCode, retry_after: Option<&str>) -> HttpFailure {
+    let seconds = retry_after
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or_else(|| {
+            if status == StatusCode::IM_A_TEAPOT {
+                // The published maximum Spot IP ban when its retry hint is unavailable.
+                3 * 24 * 60 * 60
+            } else {
+                60
+            }
+        });
+    let mut cooldown = COOLDOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = Instant::now();
+    let longer = RateLimit {
+        status,
+        until: now.checked_add(Duration::from_secs(seconds)),
+    };
+    let current = cooldown.get_or_insert(longer);
+    // A response from a request already in flight must never shorten the hold.
+    if current.until.is_some() && (longer.until.is_none() || longer.until > current.until) {
+        *current = longer;
+    }
+    current.active(now).expect("a positive delay was installed")
+}
+
 pub(crate) fn get_with_agent(
     agent: &ureq::Agent,
     url: &str,
     config: BinanceHttpConfig,
 ) -> CryptoResult<Vec<u8>> {
+    request_bytes(agent, url, config).map_err(HttpFailure::into_crypto)
+}
+
+fn request_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    config: BinanceHttpConfig,
+) -> Result<Vec<u8>, HttpFailure> {
+    let cooling = COOLDOWN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .and_then(|limit| limit.active(Instant::now()));
+    if let Some(error) = cooling {
+        return Err(error);
+    }
+    let transport = |message| HttpFailure::Other(CryptoError::Transport(message));
     let mut response = agent
         .get(url)
         .config()
         .timeout_global(Some(config.timeout))
+        .http_status_as_error(false)
         .build()
         .call()
-        .map_err(|error| CryptoError::Transport(http_error_summary(&error)))?;
+        .map_err(|error| transport(http_error_summary(&error)))?;
+    let status = response.status();
+    if matches!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS | StatusCode::IM_A_TEAPOT
+    ) {
+        return Err(note_rate_limit(
+            status,
+            response
+                .headers()
+                .get(RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+        ));
+    }
+    if !status.is_success() {
+        return Err(transport(http_error_summary(&ureq::Error::StatusCode(
+            status.as_u16(),
+        ))));
+    }
     let mut bytes = Vec::new();
     response
         .body_mut()
         .as_reader()
         .take(config.maximum_bytes as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| CryptoError::Transport("binance HTTP response is unreadable".to_string()))?;
+        .map_err(|_| transport("binance HTTP response is unreadable".to_string()))?;
     if bytes.len() > config.maximum_bytes {
-        return Err(CryptoError::Transport(
+        return Err(transport(
             "binance HTTP response exceeds the bound".to_string(),
         ));
     }
@@ -359,12 +482,156 @@ pub(crate) fn get_with_agent(
 
 fn http_error_summary(error: &ureq::Error) -> String {
     match error {
-        ureq::Error::StatusCode(429) => "binance rate limit reached (HTTP 429)".to_string(),
         ureq::Error::StatusCode(451) => {
             "binance endpoint is restricted in this region (HTTP 451)".to_string()
         }
         ureq::Error::StatusCode(code) => format!("binance HTTP request failed (HTTP {code})"),
         ureq::Error::Timeout(_) => "binance HTTP request timed out".to_string(),
         _ => "binance HTTP request failed".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use ureq::unversioned::{
+        resolver::{ResolvedSocketAddrs, Resolver},
+        transport::{Buffers, ConnectionDetails, Connector, LazyBuffers, NextTimeout, Transport},
+    };
+
+    type BlockedReply = (mpsc::Sender<()>, Mutex<mpsc::Receiver<()>>);
+
+    #[derive(Debug)]
+    struct Fixture {
+        calls: Arc<Mutex<Vec<String>>>,
+        ban_reply: Option<BlockedReply>,
+    }
+
+    impl Resolver for Fixture {
+        fn resolve(
+            &self,
+            _: &ureq::http::Uri,
+            _: &ureq::config::Config,
+            _: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addresses = self.empty();
+            addresses.push("127.0.0.1:1".parse().expect("unused fixture address"));
+            Ok(addresses)
+        }
+    }
+
+    impl Connector for Fixture {
+        type Out = Reply;
+
+        fn connect(
+            &self,
+            details: &ConnectionDetails<'_>,
+            _: Option<()>,
+        ) -> Result<Option<Reply>, ureq::Error> {
+            let host = details.uri.host().expect("fixture host");
+            self.calls.lock().expect("request log").push(host.into());
+            let response: &'static [u8] = if details.uri.path() == "/limit"
+                && Some(host) == BINANCE_SPOT_REST_URL.strip_prefix("https://")
+            {
+                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 600\r\nContent-Length: 0\r\n\r\n"
+            } else if let Some((sent, release)) = &self.ban_reply {
+                sent.send(()).expect("request admitted");
+                release
+                    .lock()
+                    .expect("ban reply")
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("release in-flight HTTP 418");
+                b"HTTP/1.1 418 I'm a Teapot\r\nRetry-After: 900\r\nContent-Length: 0\r\n\r\n"
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[]"
+            };
+            Ok(Some(Reply {
+                response,
+                buffers: LazyBuffers::new(1024, 1024),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Reply {
+        response: &'static [u8],
+        buffers: LazyBuffers,
+    }
+
+    impl Transport for Reply {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+        fn transmit_output(&mut self, _: usize, _: NextTimeout) -> Result<(), ureq::Error> {
+            Ok(())
+        }
+        fn await_input(&mut self, _: NextTimeout) -> Result<bool, ureq::Error> {
+            let amount = self.response.len();
+            self.buffers.input_append_buf()[..amount].copy_from_slice(self.response);
+            self.buffers.input_appended(amount);
+            self.response = &[];
+            Ok(amount != 0)
+        }
+        fn is_open(&mut self) -> bool {
+            false
+        }
+        fn is_tls(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn binance_cooldown_blocks_spot_fallback_and_other_agents() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let agent = |ban_reply| {
+            ureq::Agent::with_parts(
+                ureq::Agent::config_builder().proxy(None).build(),
+                Fixture {
+                    calls: Arc::clone(&calls),
+                    ban_reply,
+                },
+                Fixture {
+                    calls: Arc::clone(&calls),
+                    ban_reply: None,
+                },
+            )
+        };
+        let config = BinanceHttpConfig::default();
+        let spot = agent(None);
+        let futures = agent(None);
+        let (sent, pending) = mpsc::channel();
+        let (reply, release) = mpsc::channel();
+        let in_flight = agent(Some((sent, Mutex::new(release))));
+        std::thread::scope(|scope| {
+            let ban = scope.spawn(|| request_bytes(&in_flight, BINANCE_FUTURES_REST_URL, config));
+            pending
+                .recv_timeout(Duration::from_secs(3))
+                .expect("second request already admitted");
+
+            assert!(
+                spot_bytes(&spot, "/limit", config).is_err(),
+                "a 429 cannot fall back"
+            );
+            assert!(matches!(
+                request_bytes(&futures, BINANCE_FUTURES_REST_URL, config),
+                Err(HttpFailure::RateLimited { status: StatusCode::TOO_MANY_REQUESTS, remaining: Some(wait) })
+                    if wait > Duration::from_secs(590)
+            ));
+            reply.send(()).expect("release the in-flight ban");
+            assert!(matches!(
+                ban.join().expect("in-flight request"),
+                Err(HttpFailure::RateLimited { status: StatusCode::IM_A_TEAPOT, remaining: Some(wait) })
+                    if wait > Duration::from_secs(890)
+            ));
+
+            // Another independent client sees the longer ban; there were only two actual sends.
+            assert!(matches!(
+                request_bytes(&futures, BINANCE_FUTURES_REST_URL, config),
+                Err(HttpFailure::RateLimited { status: StatusCode::IM_A_TEAPOT, remaining: Some(wait) })
+                    if wait > Duration::from_secs(890)
+            ));
+            assert_eq!(calls.lock().expect("request log").len(), 2);
+        });
     }
 }

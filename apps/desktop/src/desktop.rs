@@ -808,18 +808,6 @@ fn instrument_interval(
         .unwrap_or(interval)
 }
 
-/// The instrument menu opens on the results for its current query, an empty one
-/// listing the provider's markets or products. A completed chart selection consumes
-/// the search it came from (one-shot selection authorization), and closing the menu
-/// clears the query, so an idle browser that no longer lists `query` searches again.
-fn instrument_listing_refresh_needed(
-    browser: &SymbolBrowser,
-    selection_pending: bool,
-    query: &str,
-) -> bool {
-    !selection_pending && !browser.lists_query(query) && !browser.search_pending()
-}
-
 #[cfg(feature = "diagnostics")]
 const FOREGROUND_INTERACTION_SAMPLE_CAPACITY: usize = 128;
 
@@ -4754,7 +4742,11 @@ mod trading_corruption_tests {
     #[test]
     fn quarantine_respects_native_open_handle_semantics() {
         use std::io::Read as _;
-        let [database, wal, shm] = database_fixture("native-handle");
+        let paths = database_fixture("native-handle");
+        #[cfg(target_os = "macos")]
+        let [database, ..] = paths;
+        #[cfg(target_os = "windows")]
+        let [database, wal, shm] = paths;
         let directory = database.parent().expect("trading folder");
         let root = directory.parent().expect("fixture parent");
         let mut database_handle = fs::File::open(&database).expect("live database handle");
@@ -4769,21 +4761,26 @@ mod trading_corruption_tests {
                 .open(directory)
                 .expect("live trading directory handle");
             assert!(quarantine(&database).is_err());
-            assert_database_files([database.clone(), wal.clone(), shm.clone()]);
+            assert_database_files([database.clone(), wal, shm]);
             drop(locked);
         }
         #[cfg(target_os = "macos")]
-        database_handle
-            .try_lock_shared()
-            .expect("advisory database lock");
-
-        let archived = quarantine(&database).expect("whole group archives");
+        let archived = {
+            database_handle
+                .try_lock_shared()
+                .expect("advisory database lock");
+            quarantine(&database).expect("whole group archives")
+        };
         let mut original = Vec::new();
         database_handle
             .read_to_end(&mut original)
             .expect("existing handle keeps its bytes");
         assert_eq!(original, b"database");
         drop(database_handle);
+
+        // Windows can deny a directory rename while a child file is still open.
+        #[cfg(target_os = "windows")]
+        let archived = quarantine(&database).expect("closed database group archives");
         assert_database_files([
             archived.clone(),
             archived.with_extension("sqlite3-wal"),
@@ -5640,6 +5637,7 @@ mod workspace_tabs;
 mod layout_tabs;
 
 struct ConfiguredDesktop {
+    public_crypto_browse: symbol_browser::BrowseCache,
     workspace_panes: Vec<engine_market_worker::WorkspaceMarketPane>,
     restored_workspace: WorkspaceState,
     workspace_factory: engine_market_worker::WorkspaceMarketFactory,
@@ -5703,6 +5701,7 @@ fn configured_market_workers(
         lifecycle.workspace.chart_chrome.as_ref(),
     );
     Ok(Some(ConfiguredDesktop {
+        public_crypto_browse: symbol_browser::BrowseCache::open(services.persistence.data_root()),
         workspace_panes: group.initial,
         restored_workspace: lifecycle.workspace,
         workspace_factory: group.factory,
@@ -6121,6 +6120,7 @@ fn prepare_application(initial_theme: &AerisTheme, cx: &mut App) {
 /// Opens the authenticated workspace.
 /// Startup I/O has completed on a background worker before entering GPUI.
 fn mount_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle, cx: &mut App) {
+    cx.set_global(configured.public_crypto_browse);
     let chart_chrome = configured.chart_chrome;
     let restored_theme = chart_chrome.theme();
     cx.set_global(base_theme(&restored_theme));

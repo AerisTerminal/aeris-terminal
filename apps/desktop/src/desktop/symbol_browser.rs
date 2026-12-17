@@ -11,6 +11,9 @@ use aeris_localization::{panels, tr};
 use aeris_market_runtime::{ProviderInstrumentKind, ProviderInstrumentSummary};
 use std::num::NonZeroUsize;
 
+mod browse_cache;
+pub(super) use browse_cache::BrowseCache;
+
 pub(crate) const MAXIMUM_SYMBOL_QUERY_BYTES: usize = 64;
 pub(crate) const MAXIMUM_SYMBOL_RESULTS: usize = 256;
 /// Exchanges remembered per provider for the scope menu.
@@ -241,6 +244,41 @@ impl ProviderLane {
             .is_some_and(|search| search.lane == SymbolSearchLane::Query)
     }
 
+    /// Narrow only dated contracts from an answered product search. The original
+    /// request still authorizes selection. A broader query needs a fresh answer.
+    fn narrow_contracts(&mut self, query: &str) -> bool {
+        let Some(previous) = self.completed_query.as_deref() else {
+            return false;
+        };
+        if previous.is_empty()
+            || self.pending.is_some()
+            || query.len() <= previous.len()
+            || !query
+                .get(..previous.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(previous))
+        {
+            return false;
+        }
+        self.results.retain(|row| {
+            row.kind == ProviderInstrumentKind::Instrument
+                && row.expiration_date.is_some()
+                && product_code(row).is_some_and(|root| {
+                    previous
+                        .get(..root.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(root))
+                })
+                && row
+                    .symbol
+                    .get(..query.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(query))
+        });
+        if self.results.is_empty() {
+            return false;
+        }
+        self.completed_query = Some(query.to_owned());
+        true
+    }
+
     fn lists(&self, query: &str) -> bool {
         !self.results.is_empty() && self.completed_query.as_deref() == Some(query)
     }
@@ -429,11 +467,25 @@ impl SymbolBrowser {
         NonZeroUsize::new(self.next_search_id).unwrap_or(NonZeroUsize::MIN)
     }
 
-    /// Sends `query` to every lane at once. A lane still waiting for an older search drops
+    /// Search lanes that cannot narrow their results. A lane waiting for an older search drops
     /// that reply when it arrives.
     pub(crate) fn begin_search(
         &mut self,
         query: &str,
+    ) -> Result<Vec<SymbolSearchRequest>, &'static str> {
+        self.plan_search(query, false)
+    }
+
+    /// Closing clears the field while providers may still be answering old text.
+    /// Reuse only work for the visible query, independently for each provider.
+    pub(super) fn reopen(&mut self, query: &str) -> Result<Vec<SymbolSearchRequest>, &'static str> {
+        self.plan_search(query, self.query.as_deref() == Some(query.trim()))
+    }
+
+    fn plan_search(
+        &mut self,
+        query: &str,
+        reuse_current: bool,
     ) -> Result<Vec<SymbolSearchRequest>, &'static str> {
         let query = query.trim();
         validate_query(query)?;
@@ -443,22 +495,28 @@ impl SymbolBrowser {
         Ok(self
             .lanes
             .iter_mut()
-            .map(|lane| {
-                lane.results.clear();
+            .filter_map(|lane| {
+                if reuse_current && (lane.pending.is_some() || lane.lists(query)) {
+                    return None;
+                }
                 lane.opening = None;
+                if lane.narrow_contracts(query) {
+                    return None;
+                }
+                lane.results.clear();
                 lane.failure = None;
                 lane.pending = Some(PendingSymbolSearch {
                     id: request_id,
                     query: query.to_string(),
                     lane: SymbolSearchLane::Query,
                 });
-                SymbolSearchRequest {
+                Some(SymbolSearchRequest {
                     provider: lane.provider,
                     request_id,
                     query: query.to_string(),
                     lane: SymbolSearchLane::Query,
                     exchange,
-                }
+                })
             })
             .collect())
     }
@@ -769,7 +827,7 @@ impl SymbolBrowser {
         self.lanes.iter().any(|lane| !lane.results.is_empty())
     }
 
-    /// Whether the shown results answer `query`, so reopening the menu needs no new search.
+    #[cfg(test)]
     pub(crate) fn lists_query(&self, query: &str) -> bool {
         let query = query.trim();
         self.lanes.iter().any(|lane| lane.lists(query))
@@ -823,11 +881,58 @@ impl SymbolBrowser {
         }
     }
 
-    /// The menu rows: every lane's rows in the fixed provider order.
-    pub(crate) fn menu_entries(&self) -> Vec<InstrumentMenuEntry> {
+    pub(super) fn confirmed_browse(
+        &self,
+        provider: ProviderId,
+        request_id: NonZeroUsize,
+    ) -> Option<&[ProviderInstrumentSummary]> {
+        let lane = self.lanes.iter().find(|lane| lane.provider == provider)?;
+        (self.scope.exchange().is_none()
+            && lane.completed_search_id == Some(request_id)
+            && lane.completed_query.as_deref() == Some(""))
+        .then_some(&lane.results)
+    }
+
+    fn browse_preview<'a>(&self, lane: &ProviderLane, cache: &'a BrowseCache) -> &'a [String] {
+        if self.query.as_deref() == Some("")
+            && self.scope.exchange().is_none()
+            && lane.results.is_empty()
+            && (lane.query_pending() || lane.failure.is_some())
+        {
+            cache.rows(lane.provider.id())
+        } else {
+            &[]
+        }
+    }
+
+    pub(super) fn shows_browse_preview(&self, cache: &BrowseCache) -> bool {
+        self.lanes
+            .iter()
+            .any(|lane| !self.browse_preview(lane, cache).is_empty())
+    }
+
+    /// Preserve provider order. Preview rows never enter the results or selection state.
+    pub(super) fn menu_entries(&self, cache: Option<&BrowseCache>) -> Vec<InstrumentMenuEntry> {
         let mut entries = Vec::new();
         for lane in &self.lanes {
             lane.push_entries(&mut entries, self.selected.as_ref());
+            if let Some(cache) = cache {
+                let detail = if lane.query_pending() {
+                    tr!(panels::CONTEXT_STATUS_PENDING)
+                } else {
+                    tr!(panels::CONTEXT_STATUS_UNAVAILABLE)
+                };
+                entries.extend(self.browse_preview(lane, cache).iter().map(|label| {
+                    InstrumentMenuEntry {
+                        provider: lane.provider,
+                        label: label.clone(),
+                        description: None,
+                        detail: Some(detail.to_string()),
+                        checked: false,
+                        action: InstrumentMenuAction::Inert,
+                    }
+                }));
+            }
         }
         entries
     }

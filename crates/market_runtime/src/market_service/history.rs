@@ -1529,16 +1529,9 @@ impl Coordinator<'_> {
         };
         self.pending.remove(series);
         self.series_live_if_ready(series);
-        if range.is_none() && replacing_existing {
-            diagnostic!(
-                "Aeris market series recovery finished for {} generation={}",
-                series.instrument_id,
-                generation.0.get()
-            );
-        }
         self.execute_studies_after_history_install(series, repaired_timestamp_span);
-        if seeds_live {
-            self.publish_seeded_handoff(series);
+        if (!seeds_live || self.publish_seeded_handoff(series)) && range.is_none() {
+            self.report_rithmic_recovery(ticket);
         }
         if let Some(coverage) = self.history.coverage_mut(series, ticket.provider) {
             coverage.confirmed_empty = None;
@@ -1554,6 +1547,15 @@ impl Coordinator<'_> {
             let _ = self.request_viewport_history(consumer_id, consumer_generation, viewport);
         }
         self.dispatch_deferred_history(ticket, generation);
+    }
+
+    fn report_rithmic_recovery(&mut self, ticket: &HistoryTicket) {
+        if ticket.series.provider_id == "rithmic"
+            && !self.history.is_detached(&ticket.series, ticket.provider)
+            && let Some(live) = self.series.get_mut(&ticket.series)
+        {
+            live.finish_feed_recovery();
+        }
     }
 
     fn install_forming_only_history(
@@ -2044,23 +2046,8 @@ impl Coordinator<'_> {
             .map(|(_, _, viewport)| viewport);
         let current = self.engine.series_snapshot(series);
         let rejoining_current = range.is_none() && was_detached;
-        // The covering endpoint normally retains the live forming tail. An
-        // opaque native fallback is different: a provider-confirmed close at
-        // that very timestamp must supersede it, without losing older pages.
         let settles_opaque_forming = range.is_none()
-            && self
-                .series
-                .trade(series)
-                .is_some_and(|trade| trade.opaque_forming)
-            && current
-                .as_ref()
-                .filter(|current| current.forming)
-                .and_then(|current| current.bars.last())
-                .is_some_and(|tail| {
-                    snapshot.bars.iter().any(|bar| {
-                        bar.exchange_timestamp_unix_nanos == tail.exchange_timestamp_unix_nanos
-                    })
-                });
+            && self.history_settles_opaque_forming(series, current.as_deref(), &snapshot.bars);
         let disjoint_newer = current.as_ref().is_some_and(|current| {
             range.is_some_and(|requested| {
                 requested.start_unix_nanos
@@ -2110,6 +2097,27 @@ impl Coordinator<'_> {
             replace_window: detached_from_live || rejoining_current || settles_opaque_forming,
             detached_from_live,
         })
+    }
+
+    // A provider-confirmed close at the same timestamp supersedes an opaque
+    // native fallback, unlike ordinary covering history that retains a live forming tail.
+    fn history_settles_opaque_forming(
+        &self,
+        series: &BarSeriesKey,
+        current: Option<&SeriesSnapshot>,
+        completed: &[MarketBar],
+    ) -> bool {
+        self.series
+            .trade(series)
+            .is_some_and(super::TradeModel::has_opaque_forming)
+            && current
+                .filter(|current| current.forming)
+                .and_then(|current| current.bars.last())
+                .is_some_and(|tail| {
+                    completed.iter().any(|bar| {
+                        bar.exchange_timestamp_unix_nanos == tail.exchange_timestamp_unix_nanos
+                    })
+                })
     }
 
     pub(super) fn prune_history_tracking(&mut self) {

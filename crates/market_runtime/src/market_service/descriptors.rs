@@ -198,6 +198,7 @@ pub enum SelectionOutcome {
 pub enum SelectionError {
     Superseded,
     InstrumentUnavailable,
+    CatalogRejected(crate::ProviderCatalogRejectionReason),
     UnsupportedInterval,
     InvalidViewport,
     DemandRejected(String),

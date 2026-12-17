@@ -864,7 +864,7 @@ pub(super) fn apply_selection_outcome(
                     LocalCommandOutcome::CatalogSwitch {
                         sequence,
                         browser_generation,
-                        result: Err(format!("{error:?}")),
+                        result: Err(error),
                     }
                 }
                 Some((sequence, super::ReplacementOrigin::Direct)) => {

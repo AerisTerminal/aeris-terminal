@@ -5050,11 +5050,11 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn candle_repair_requires_matching_live_revision_and_is_idempotent() {
-        use super::super::provider_event::{
-            ProviderCandleRepair, ProviderCandleSymbol, ProviderEventKind,
-        };
+    fn chart_with_closed_live_candle(
+        symbol: impl Fn() -> super::super::provider_event::ProviderCandleSymbol,
+    ) -> (Coordinator<'static>, ConsumerId, BarSeriesKey, MarketBar) {
+        use super::super::provider_event::ProviderEventKind;
+
         let (mut coordinator, history, consumer, series) = connecting_hyperliquid_chart();
         coordinator.handle_provider_event(crate::hyperliquid_realtime::into_wire_provider_event(
             HyperliquidRealtimeEvent::Connected(1),
@@ -5062,17 +5062,6 @@ mod tests {
         complete_hyperliquid_history_with_forming(&mut coordinator, &history);
         drop(drain_series_publications(&mut coordinator, consumer));
         let before = forming_minute_bar(3, 700, 102);
-        let after = MarketBar {
-            source_sequence: 702,
-            high: 107,
-            close: 105,
-            volume: 4,
-            ..before
-        };
-        let symbol = || ProviderCandleSymbol {
-            coin: "BTC".into(),
-            interval: "1m".into(),
-        };
         for bar in [before, forming_minute_bar(4, 701, 103)] {
             coordinator.handle_provider_event(super::super::WireProviderEvent {
                 provider: "hyperliquid",
@@ -5085,6 +5074,24 @@ mod tests {
         }
         coordinator.publish_lifecycle_live();
         drop(drain_series_publications(&mut coordinator, consumer));
+        (coordinator, consumer, series, before)
+    }
+
+    #[test]
+    fn candle_repair_requires_matching_live_revision_and_is_idempotent() {
+        use super::super::provider_event as event_types;
+        let symbol = || event_types::ProviderCandleSymbol {
+            coin: "BTC".into(),
+            interval: "1m".into(),
+        };
+        let (mut coordinator, consumer, series, before) = chart_with_closed_live_candle(symbol);
+        let after = MarketBar {
+            source_sequence: 702,
+            high: 107,
+            close: 105,
+            volume: 4,
+            ..before
+        };
         let original = coordinator
             .engine
             .series_snapshot(&series)
@@ -5092,7 +5099,7 @@ mod tests {
         let event = |generation, before| super::super::WireProviderEvent {
             provider: "hyperliquid",
             generation,
-            kind: ProviderEventKind::CandleRepair(ProviderCandleRepair {
+            kind: event_types::ProviderEventKind::CandleRepair(event_types::ProviderCandleRepair {
                 symbol: symbol(),
                 before,
                 after,
@@ -5123,13 +5130,11 @@ mod tests {
             .engine
             .series_snapshot(&series)
             .expect("repaired chart");
-        assert_eq!(
-            fixed.bars[3],
-            MarketBar {
-                source_sequence: original.bars[3].source_sequence,
-                ..after
-            }
-        );
+        let expected = MarketBar {
+            source_sequence: original.bars[3].source_sequence,
+            ..after
+        };
+        assert_eq!(fixed.bars[3], expected);
         assert_eq!(fixed.bars.last(), original.bars.last());
         assert!(fixed.forming);
         assert_eq!(
@@ -6437,6 +6442,67 @@ mod tests {
                 order_count: None,
             }),
         }
+    }
+
+    #[test]
+    fn rithmic_recovery_marker_waits_for_the_current_covering_history_and_tail() {
+        use super::super::clock::Clock;
+
+        let (mut coordinator, history_rx, clock, series) = quiet_rithmic_trade_series();
+        clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));
+        let started = clock.monotonic();
+        coordinator.recover_stalled_live_series();
+        let request = history_rx.try_recv().expect("covering history requested");
+        let mut bars = minute_bars(3, 2);
+        let forming = bars.pop().expect("forming tail");
+        let recovered = HistorySnapshot {
+            price_scale: 2,
+            quantity_scale: 0,
+            bars,
+            forming: Some(FormingBar {
+                bar: forming,
+                trades: None,
+            }),
+            handoff_boundary_unix_nanos: Some(forming.exchange_timestamp_unix_nanos),
+            backwards_exhausted: false,
+        };
+        let mut stale = request.ticket.clone();
+        stale.seq += 1;
+        coordinator.history_completed(
+            &stale,
+            request.provider_generation,
+            None,
+            Ok(recovered.clone()),
+        );
+        assert_eq!(
+            coordinator
+                .series
+                .trade_lifecycle(&series)
+                .expect("tracking")
+                .recovery_started,
+            Some(started),
+        );
+        clock.advance(Duration::from_secs(2));
+        coordinator.history_completed(
+            &request.ticket,
+            request.provider_generation,
+            None,
+            Ok(recovered),
+        );
+        let canonical = coordinator
+            .engine
+            .series_snapshot(&series)
+            .expect("canonical history");
+        assert!(canonical.forming);
+        assert_eq!(canonical.bars.last(), Some(&forming));
+        assert_eq!(
+            coordinator
+                .series
+                .trade_lifecycle(&series)
+                .expect("tracking")
+                .recovery_started,
+            None,
+        );
     }
 
     #[test]

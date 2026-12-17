@@ -6,12 +6,14 @@ use crate::{
     DecodedTimeBarType, ExitPositionRequest, HistorySource, NewOrderRequest, ProviderSessionDriver,
     ProviderSessionEvent, RITHMIC_APPLICATION_NAME, ReplayKind, RetryDisposition,
     RithmicAccountKey, RithmicApplication, RithmicBracketLevel, RithmicBracketSide,
-    RithmicCallbackLimits, RithmicCredentialBytes, RithmicCredentials, RithmicGateway,
-    RithmicOrderConnection, RithmicOrderDuration, RithmicOrderPlacement, RithmicOrderPlantMessage,
-    RithmicOrderSide, RithmicOrderType, RithmicPnlPlantMessage, RithmicProviderConfig,
-    RithmicProviderDriver, RithmicProviderEvents, RithmicRequestKind, RithmicRequestOutcome,
+    RithmicCallbackLimits, RithmicCatalogEvent, RithmicCredentialBytes, RithmicCredentials,
+    RithmicDataFamily, RithmicGateway, RithmicInstrumentSelection, RithmicOrderConnection,
+    RithmicOrderDuration, RithmicOrderPlacement, RithmicOrderPlantMessage, RithmicOrderSide,
+    RithmicOrderType, RithmicPnlPlantMessage, RithmicProviderConfig, RithmicProviderDriver,
+    RithmicProviderEvents, RithmicReadOnlySubscription, RithmicRequestKind, RithmicRequestOutcome,
     RithmicSession, RithmicSessionError, RithmicSessionLimits, RithmicSessionMessage,
-    RithmicUserType, SessionGeneration, TimeBarReplayRequest, TimeBarType,
+    RithmicSymbolSearch, RithmicUserType, SearchPattern, SessionGeneration,
+    SymbolSearchCollectionRequest, TimeBarReplayRequest, TimeBarType,
     endpoint::RithmicEndpoint,
     generated::rti,
     session::{ConnectionControl, STOPPING_LOGOUT_TIMEOUT},
@@ -1080,6 +1082,161 @@ fn discovery_response_deadline_is_bounded_and_transient() {
         .join()
         .expect("deadline Rithmic TLS server did not panic")
         .expect("deadline Rithmic TLS scenario completed");
+}
+
+#[test]
+fn cold_catalog_selection_does_not_wait_for_a_quote_subscription_ack() {
+    let fixture = LocalTlsFixture::bind();
+    let (mut driver, events) = fixture_driver(fixture.endpoint, fixture.client_config);
+    let server = thread::spawn(move || {
+        serve_catalog_reference_without_quotes(&fixture.listener, &fixture.server_config)
+    });
+    let session = session_generation(1);
+    driver
+        .start_session(session, fixture_credential_bytes().as_bytes())
+        .expect("fixture ticker connects");
+    wait_for_instruments(&events);
+    let search_generation = NonZeroUsize::MIN;
+    let search = |generation| {
+        RithmicSymbolSearch::try_new(
+            generation,
+            "ESM7",
+            SymbolSearchCollectionRequest {
+                exchange: Some("CME".into()),
+                product_code: None,
+                maximum_results: NonZeroUsize::MIN,
+            },
+            None,
+            SearchPattern::Equals,
+        )
+        .expect("fixture search validates")
+    };
+    events
+        .search_symbols(session, search(search_generation))
+        .expect("search sends");
+    assert!(matches!(
+        recv_catalog_fixture(&events),
+        RithmicCatalogEvent::SearchCompleted { search_generation: result, .. }
+            if result == search_generation
+    ));
+    let selection_generation = search_generation.checked_add(1).expect("next selection");
+    let quote = RithmicReadOnlySubscription::try_new([RithmicDataFamily::Quotes])
+        .expect("valid quote intent");
+    let selection = RithmicInstrumentSelection::try_new_reference_only(
+        selection_generation,
+        search_generation,
+        "ESM7",
+        "CME",
+        "fixture-entitlement",
+        quote,
+    )
+    .expect("fixture selection validates");
+    events
+        .select_instrument(session, selection)
+        .expect("selection sends");
+    assert!(matches!(
+        recv_catalog_fixture(&events),
+        RithmicCatalogEvent::SelectionInstalled { selection_generation: result, instrument, .. }
+            if result == selection_generation
+                && instrument.provider_symbol == "ESM7"
+                && instrument.venue_id == "CME"
+    ));
+    let follow_up = selection_generation.checked_add(1).expect("next search");
+    events
+        .search_symbols(session, search(follow_up))
+        .expect("the same ticker still accepts catalog searches");
+    assert!(matches!(
+        recv_catalog_fixture(&events),
+        RithmicCatalogEvent::SearchCompleted { search_generation, .. }
+            if search_generation == follow_up
+    ));
+    driver.stop_session(session).expect("fixture ticker stops");
+    server
+        .join()
+        .expect("fixture thread")
+        .expect("fixture wire behavior");
+}
+
+fn recv_catalog_fixture(events: &RithmicProviderEvents) -> RithmicCatalogEvent {
+    let deadline = Instant::now() + SERVER_IO_TIMEOUT;
+    loop {
+        if let Some(callback) = events.try_recv_catalog() {
+            return callback.event;
+        }
+        assert!(Instant::now() < deadline, "fixture catalog reply timed out");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+fn serve_catalog_reference_without_quotes(
+    listener: &TcpListener,
+    server_config: &Arc<ServerConfig>,
+) -> Result<(), String> {
+    let mut ticker = accept_ticker_login(listener, server_config)?;
+    assert_heartbeat_request(&read_binary(&mut ticker)?);
+    send_frame(&mut ticker, heartbeat_response())?;
+    let search = read_binary(&mut ticker)?;
+    serve_fixture_future_search(&mut ticker, &search)?;
+    let symbol = Some("ESM7".to_string());
+    let exchange = Some("CME".to_string());
+    let reference = rti::RequestReferenceData::decode(read_binary(&mut ticker)?.as_slice())
+        .map_err(|error| error.to_string())?;
+    assert_eq!(reference.symbol, symbol);
+    assert_eq!(reference.exchange, exchange);
+    send_frame(
+        &mut ticker,
+        rti::ResponseReferenceData {
+            template_id: 15,
+            rp_code: vec!["0".into()],
+            symbol,
+            exchange,
+            min_qprice_change: Some(0.25),
+            min_qprice_change_precision: Some(2),
+            ..Default::default()
+        }
+        .encode_to_vec(),
+    )?;
+    let next = read_binary(&mut ticker)?;
+    let update =
+        rti::RequestMarketDataUpdate::decode(next.as_slice()).map_err(|error| error.to_string())?;
+    if update.template_id == 100 {
+        return send_frame(
+            &mut ticker,
+            rti::ResponseMarketDataUpdate {
+                template_id: 101,
+                rp_code: vec!["1".into()],
+                ..Default::default()
+            }
+            .encode_to_vec(),
+        );
+    }
+    serve_fixture_future_search(&mut ticker, &next)?;
+    serve_logout(&mut ticker)
+}
+
+fn serve_fixture_future_search(ticker: &mut ServerWebSocket, frame: &[u8]) -> Result<(), String> {
+    let search = rti::RequestSearchSymbols::decode(frame).map_err(|error| error.to_string())?;
+    assert_eq!(search.search_text.as_deref(), Some("ESM7"));
+    let symbol = Some("ESM7".to_string());
+    let exchange = Some("CME".to_string());
+    for response in [
+        rti::ResponseSearchSymbols {
+            template_id: 110,
+            rq_handler_rp_code: vec!["0".into()],
+            symbol: symbol.clone(),
+            exchange: exchange.clone(),
+            instrument_type: Some("FUTURE".into()),
+            ..Default::default()
+        },
+        rti::ResponseSearchSymbols {
+            template_id: 110,
+            rp_code: vec!["0".into()],
+            ..Default::default()
+        },
+    ] {
+        send_frame(ticker, response.encode_to_vec())?;
+    }
+    Ok(())
 }
 
 struct LocalTlsFixture {

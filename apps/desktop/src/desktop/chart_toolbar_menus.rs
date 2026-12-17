@@ -237,7 +237,7 @@ fn instrument_selector_state(
 ) -> InstrumentSelectorState {
     InstrumentSelectorState {
         label: terminal_instrument_label(app_state),
-        message: app_state.symbol_selector_status(),
+        message: app_state.symbol_selector_status(cx),
         instruments: app_state.instrument_entries(cx),
         input: app_state.symbol_entry.input().cloned(),
         availability: InstrumentSelectorAvailability {

@@ -3936,7 +3936,7 @@ fn pane_harness_catalog_request_fences_old_series_before_catalog_reply(cx: &mut 
     let failure = LocalCommandOutcome::CatalogSwitch {
         sequence: request.sequence,
         browser_generation: request.browser_generation,
-        result: Err("catalog failed".into()),
+        result: Err(aeris_market_runtime::SelectionError::InstrumentUnavailable),
     };
     harness
         .publications
@@ -5277,7 +5277,7 @@ fn reject_search_on_full_queue(harness: &PaneHarness, cx: &mut VisualTestContext
     cx.read(|cx| {
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(
-            harness.pane.read(cx).symbol_selector_status(),
+            harness.pane.read(cx).symbol_selector_status(cx),
             "No markets found",
             "a full command queue fails the search instead of queueing it; only the notice reports it"
         );
@@ -5349,7 +5349,7 @@ fn pane_harness_full_symbol_search_queue_reports_once_and_a_retry_clears(cx: &mu
     cx.read(|cx| {
         let toaster = &harness.window.read(cx).toaster;
         assert_eq!(
-            harness.pane.read(cx).symbol_selector_status(),
+            harness.pane.read(cx).symbol_selector_status(cx),
             "No markets found"
         );
         assert_eq!(toaster.notices(), []);
@@ -5467,7 +5467,7 @@ fn choose_front_month(
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].label, "NQ");
         assert_eq!(
-            pane.symbol_selector_status(),
+            pane.symbol_selector_status(cx),
             "1 product · choose one for its front month"
         );
         pane.chrome.set_selection(0);
@@ -5494,7 +5494,17 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
     cx: &mut TestAppContext,
 ) {
     let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
-    let (harness, cx) = PaneHarness::open(cx);
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let previous_chart = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .chart
+            .as_ref()
+            .expect("original chart")
+            .entity_id()
+    });
     let commands = harness.commands.as_ref().expect("command receiver");
     let searches = || {
         std::iter::from_fn(|| commands.try_recv().ok())
@@ -5551,6 +5561,34 @@ fn pane_harness_rithmic_product_opens_its_front_month_from_the_empty_query_listi
         ("NQZ6", "CME")
     );
     cx.read(|cx| assert_eq!(harness.window.read(cx).toaster.notices(), []));
+    harness.deliver(
+        PaneProjectionEvent::LocalCommandOutcome(LocalCommandOutcome::CatalogSwitch {
+            sequence: selected.sequence,
+            browser_generation: selected.browser_generation,
+            result: Err(aeris_market_runtime::SelectionError::CatalogRejected(
+                ProviderCatalogRejectionReason::SubscriptionRejected,
+            )),
+        }),
+        cx,
+    );
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(
+            pane.chart.as_ref().map(Entity::entity_id),
+            Some(previous_chart)
+        );
+        let notices = harness.window.read(cx).toaster.notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].title, "Market selection unavailable");
+        assert_eq!(
+            notices[0].detail,
+            catalog_rejection_message(
+                ProviderCatalogRejectionReason::SubscriptionRejected,
+                ProviderCatalogCommand::Selection,
+                ProviderId::find("rithmic").expect("Rithmic provider"),
+            )
+        );
+    });
 }
 
 fn nq_contract(symbol: &str, exchange: &str, expiration: &str) -> ProviderInstrumentSummary {
@@ -5577,6 +5615,42 @@ fn chart_provider_search(pane: &mut WorkspaceSurface, query: &str) -> SymbolSear
         .expect("valid query");
     assert_eq!(requests.len(), 1, "a provider scope searches one provider");
     requests.remove(0)
+}
+
+#[gpui::test]
+fn reopening_all_providers_supersedes_a_slow_previous_query(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (harness, cx) = PaneHarness::open(cx);
+    let commands = harness.commands.as_ref().expect("commands");
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.symbol_entry.set_scope(SymbolSearchScope::All);
+            pane.open_chrome_overlay(ChromeOverlay::Instrument, window, cx);
+            provider_searches(commands);
+            pane.search_symbol_query("NQH7", cx);
+            pane.close_chrome_overlay(window, cx);
+        });
+    });
+    let old = provider_searches(commands);
+    let slow = old.iter().find(|q| q.provider == "okx").expect("OKX query");
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.open_chrome_overlay(ChromeOverlay::Instrument, window, cx);
+        });
+    });
+    let fresh = provider_searches(commands);
+    let listing = fresh
+        .iter()
+        .find(|q| q.provider == "rithmic" && q.query.is_empty())
+        .expect("reopening an empty field must request the Rithmic listing");
+    complete_fixture_search(&harness, listing, nq_contract("NQH7", "CME", "20270319"));
+    complete_fixture_search(&harness, slow, nq_contract("STALE", "OKX", "20270319"));
+    harness.pane.update(cx, |pane, cx| {
+        pane.poll_market_worker(cx);
+        let entries = pane.instrument_entries(cx);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "NQH7");
+    });
 }
 
 #[gpui::test]
@@ -5636,7 +5710,10 @@ fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut Te
             "no provider headers, only the answer so far"
         );
         assert_eq!(entries[0].label, "BTC-USDC");
-        assert_eq!(pane.symbol_selector_status(), "Searching provider markets");
+        assert_eq!(
+            pane.symbol_selector_status(cx),
+            "Searching provider markets"
+        );
     });
 
     verify_exchange_scope(&harness, commands, cx);
@@ -5860,7 +5937,7 @@ fn rejected_catalog_requests(
     commands: &mpsc::Receiver<MarketWorkerCommand>,
     cx: &mut VisualTestContext,
 ) -> ProviderId {
-    let provider = harness.pane.update(cx, |pane, _| {
+    let provider = harness.pane.update(cx, |pane, cx| {
         let request = chart_provider_search(pane, "BTC");
         assert!(pane.symbol_entry.browser_mut().apply_results(
             request.provider,
@@ -5873,7 +5950,7 @@ fn rejected_catalog_requests(
             }],
         ));
         assert_eq!(
-            pane.symbol_selector_status(),
+            pane.symbol_selector_status(cx),
             "1 matching markets · search to find more"
         );
         request.provider
@@ -5885,7 +5962,7 @@ fn rejected_catalog_requests(
                 SymbolSelectionTarget::Chart,
                 cx,
             ));
-            assert_eq!(pane.symbol_selector_status(), "Selecting market");
+            assert_eq!(pane.symbol_selector_status(cx), "Selecting market");
         });
         let MarketWorkerCommand::SelectCatalog(request) =
             commands.try_recv().expect("selection dispatched")
@@ -5895,7 +5972,9 @@ fn rejected_catalog_requests(
         let failure = LocalCommandOutcome::CatalogSwitch {
             sequence: request.sequence,
             browser_generation: request.browser_generation,
-            result: Err("private-credential-sentinel".into()),
+            result: Err(aeris_market_runtime::SelectionError::DemandRejected(
+                "private-credential-sentinel".into(),
+            )),
         };
         harness
             .publications

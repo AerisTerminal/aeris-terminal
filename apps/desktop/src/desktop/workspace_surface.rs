@@ -55,6 +55,7 @@ use super::symbol_entry::SymbolEntry;
 use super::*;
 use aeris_chart_integration::{ChartTradingSession, TradingSessionCalendar};
 use aeris_localization::{tr, tr_count, workspace};
+use aeris_market_runtime::SelectionError;
 use aeris_observability::diagnostic;
 use std::rc::Rc;
 
@@ -1416,8 +1417,10 @@ impl WorkspaceSurface {
         cx.notify();
     }
 
-    pub(super) fn instrument_entries(&self, _cx: &App) -> Vec<InstrumentMenuEntry> {
-        self.symbol_entry.browser().menu_entries()
+    pub(super) fn instrument_entries(&self, cx: &App) -> Vec<InstrumentMenuEntry> {
+        self.symbol_entry
+            .browser()
+            .menu_entries(cx.try_global::<symbol_browser::BrowseCache>())
     }
 
     /// Selects an instrument row, or opens a product row's nearest-expiry contract once its
@@ -2702,7 +2705,18 @@ impl WorkspaceSurface {
                 sequence,
                 browser_generation,
                 result,
-            } => self.finish_catalog_switch(sequence, browser_generation, result.ok(), cx),
+            } => match result {
+                Ok((instrument, interval)) => {
+                    self.apply_catalog_switch(
+                        sequence,
+                        browser_generation,
+                        instrument,
+                        interval,
+                        cx,
+                    );
+                }
+                Err(error) => self.reject_catalog_switch(sequence, browser_generation, &error, cx),
+            },
             LocalCommandOutcome::DefaultSwitch { sequence, result } => {
                 self.apply_default_switch(sequence, result.ok(), cx);
             }
@@ -2738,20 +2752,6 @@ impl WorkspaceSurface {
             LocalCommandOutcome::StudyRemovalFailed { study_id } => {
                 self.apply_study_removal_failure(study_id, cx);
             }
-        }
-    }
-
-    fn finish_catalog_switch(
-        &mut self,
-        sequence: u64,
-        browser_generation: u64,
-        selection: Option<(InstallProviderInstrument, ChartInterval)>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some((instrument, interval)) = selection {
-            self.apply_catalog_switch(sequence, browser_generation, instrument, interval, cx);
-        } else {
-            self.reject_catalog_switch(sequence, browser_generation, cx);
         }
     }
 
@@ -4327,6 +4327,7 @@ impl WorkspaceSurface {
         &mut self,
         sequence: u64,
         browser_generation: u64,
+        error: &SelectionError,
         cx: &mut Context<Self>,
     ) {
         let provider = self
@@ -4341,11 +4342,22 @@ impl WorkspaceSurface {
         {
             self.market_state.symbol_selection_pending = false;
             self.symbol_entry.forget_pending_selection();
-            Self::post_symbol_selection_notice(
-                provider,
-                tr!(workspace::MARKET_SELECTION_FAILED),
-                cx,
-            );
+            let detail = match error {
+                SelectionError::CatalogRejected(reason) => {
+                    catalog_rejection_message(*reason, ProviderCatalogCommand::Selection, provider)
+                }
+                SelectionError::InstrumentUnavailable => catalog_rejection_message(
+                    ProviderCatalogRejectionReason::InstrumentUnavailable,
+                    ProviderCatalogCommand::Selection,
+                    provider,
+                ),
+                SelectionError::UnsupportedInterval => tr!(workspace::TIMEFRAME_UNAVAILABLE).into(),
+                SelectionError::Superseded => tr!(workspace::CATALOG_SEARCH_SUPERSEDED).into(),
+                SelectionError::InvalidViewport | SelectionError::DemandRejected(_) => {
+                    tr!(workspace::MARKET_SELECTION_FAILED).into()
+                }
+            };
+            Self::post_symbol_selection_notice(provider, &detail, cx);
             cx.notify();
         }
     }
@@ -4542,6 +4554,7 @@ impl WorkspaceSurface {
     }
 
     pub(super) fn poll_market_worker(&mut self, cx: &mut Context<Self>) -> usize {
+        let selection_pending = self.market_state.symbol_selection_pending;
         let chart_was_missing = self.chart.is_none();
         let (messages, disconnected) = self
             .market_worker
@@ -4560,6 +4573,12 @@ impl WorkspaceSurface {
         });
         for message in messages {
             self.apply_market_worker_message(message, cx);
+        }
+        if selection_pending
+            && !self.market_state.symbol_selection_pending
+            && self.chrome.is_overlay_open(ChromeOverlay::Instrument)
+        {
+            self.refresh_instrument_listing(cx);
         }
         if disconnected && !matches!(self.connection_state, Some(FeedConnectionState::Stopped)) {
             self.provider_failure_detail = None;
@@ -5524,16 +5543,17 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
     }
 
     fn refresh_instrument_listing(&mut self, cx: &mut Context<Self>) {
-        let query = self.symbol_entry.query(cx);
-        if !instrument_listing_refresh_needed(
-            self.symbol_entry.browser(),
-            self.market_state.symbol_selection_pending,
-            &query,
-        ) {
+        if self.market_state.symbol_selection_pending {
             return;
         }
-        // The search path posts its own keyed failure notice.
-        self.search_symbol_query(&query, cx);
+        let query = self.symbol_entry.query(cx);
+        let Ok(requests) = self.symbol_entry.browser_mut().reopen(&query) else {
+            Self::post_symbol_search_notice(tr!(workspace::MARKET_QUERY_TOO_LONG), cx);
+            return;
+        };
+        for request in requests {
+            self.dispatch_symbol_search(request, cx);
+        }
     }
 
     fn post_symbol_search_notice(detail: &'static str, cx: &mut Context<Self>) {
@@ -5576,7 +5596,7 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
     }
 
     /// Derive normal menu status from accepted browser and chart state, not a second string.
-    pub(super) fn symbol_selector_status(&self) -> String {
+    pub(super) fn symbol_selector_status(&self, cx: &App) -> String {
         if self.market_state.symbol_selection_pending {
             return tr!(workspace::SELECTING_MARKET).into();
         }
@@ -5592,6 +5612,15 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
             }
             SymbolBrowserStatus::Listed(SymbolListingSummary::Markets(count)) => {
                 return tr_count!(workspace::MATCHING_MARKETS, count);
+            }
+            SymbolBrowserStatus::NoMatches | SymbolBrowserStatus::Idle
+                if cx
+                    .try_global::<symbol_browser::BrowseCache>()
+                    .is_some_and(|cache| {
+                        self.symbol_entry.browser().shows_browse_preview(cache)
+                    }) =>
+            {
+                return tr!(workspace::CATALOG_UNAVAILABLE).into();
             }
             SymbolBrowserStatus::NoMatches => return tr!(workspace::NO_MARKETS_FOUND).into(),
             SymbolBrowserStatus::Idle => {}
@@ -5620,9 +5649,13 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
             cx.notify();
             return false;
         };
-        let mut dispatched = false;
+        let narrowed = self.symbol_entry.browser().has_results();
+        let mut dispatched = narrowed;
         for request in requests {
             dispatched |= self.dispatch_symbol_search(request, cx);
+        }
+        if narrowed {
+            self.sync_symbol_results(cx);
         }
         cx.notify();
         dispatched
@@ -5850,14 +5883,27 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
         result: ProviderInstrumentSearchResult,
         cx: &mut Context<Self>,
     ) {
-        let accepted = usize_generation(result.search_generation).is_some_and(|generation| {
-            self.symbol_entry
-                .browser_mut()
-                .apply_results(provider, generation, result.instruments)
-        });
-        if !accepted {
+        let Some(generation) = usize_generation(result.search_generation) else {
+            return;
+        };
+        if !self
+            .symbol_entry
+            .browser_mut()
+            .apply_results(provider, generation, result.instruments)
+        {
             return;
         }
+        if let Some(instruments) = self
+            .symbol_entry
+            .browser()
+            .confirmed_browse(provider, generation)
+        {
+            symbol_browser::BrowseCache::record(provider.id(), instruments, cx);
+        }
+        self.sync_symbol_results(cx);
+    }
+
+    fn sync_symbol_results(&mut self, cx: &mut Context<Self>) {
         cx.emit(PaneNoticeEvent::Clear(notification_center::NoticeKey {
             scope: cx.entity_id().as_u64(),
             kind: "symbol_search",
