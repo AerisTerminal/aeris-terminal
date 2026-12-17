@@ -541,13 +541,13 @@ impl Render for TerminalApp {
 
 impl TerminalApp {
     /// The window root every page shares: surface colors and platform typography.
-    fn page_root(&self) -> Div {
+    fn page_root(&self, background: ThemeColor) -> Div {
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .bg(gpui_color(self.theme.colors.page_background))
+            .bg(gpui_color(background))
             .text_color(gpui_color(self.theme.colors.text_primary))
             .font_family(aeris_design_system::platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
@@ -573,7 +573,7 @@ impl TerminalApp {
         );
         let (title_bar, frameless_reveal_zone) =
             self.rendered_title_bars(terminal, window, placement, Instant::now(), cx);
-        self.page_root()
+        self.page_root(self.theme.colors.surface_primary)
             .children(title_bar)
             .child(market_screener_view::market_screener_page(
                 terminal,
@@ -618,7 +618,7 @@ impl TerminalApp {
         );
         let (title_bar, frameless_reveal_zone) =
             self.rendered_title_bars(terminal, window, placement, Instant::now(), cx);
-        self.page_root()
+        self.page_root(self.theme.colors.page_background)
             .children(title_bar)
             .child(start_page)
             .children(fullscreen_hint_layer(
@@ -687,7 +687,7 @@ impl TerminalApp {
         } else {
             self.workspace_with_editor(terminal, &active, window.viewport_size(), cx)
         };
-        self.page_root()
+        self.page_root(self.theme.colors.page_background)
             .children(title_bar)
             .child(body)
             .children(drawing_tools)

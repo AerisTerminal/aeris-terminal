@@ -139,7 +139,6 @@ pub(super) fn market_screener_page(
         .gap(px(PAGE_SECTION_GAP))
         .pt(px(PAGE_PADDING_TOP))
         .px(px(PAGE_PADDING_X))
-        .bg(gpui_color(colors.page_background))
         .child(page_header(terminal, screener, theme))
         .child(screener_tabs(terminal, screener.tab(), theme))
         .map(|page| match screener.tab() {
