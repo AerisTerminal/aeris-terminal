@@ -930,6 +930,7 @@ pub(super) fn bottom_panel(
             }
             .child(trade_history_resize_handle())
         })
+        .child(panel_border(theme, PanelEdges::TOP))
         .on_drag_move::<TradeHistoryHeightDrag>(move |event, window, cx| {
             // The panel's bottom edge is the window's bottom edge, so the pointer's distance
             // from it is the requested height.

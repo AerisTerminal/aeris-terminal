@@ -187,6 +187,7 @@ pub(super) fn terminal_header(
     let dismiss = app.clone();
     div()
         .id("terminal_header")
+        .relative()
         .debug_selector(|| "terminal_header".into())
         // The chart overlay scrim begins below the header. Controls consume their
         // own clicks, so a click reaching this row is on unoccupied header space.
@@ -200,6 +201,7 @@ pub(super) fn terminal_header(
         .bg(gpui_color(theme.colors.surface_primary))
         .child(header_brand(&theme))
         .child(div().h_full().min_w_0().flex_1().pr_3().child(controls))
+        .child(panel_border(&theme, PanelEdges::BOTTOM))
 }
 
 fn header_brand(theme: &AerisTheme) -> Stateful<Div> {
@@ -841,6 +843,7 @@ pub(super) fn panel_sidebar(
                 terminal.toggle_study_editor_panel(window, terminal_cx);
             });
         });
+    let edges = PanelEdges::INNER.with(PanelEdges::RIGHT, false);
     div()
         .flex_none()
         .h_full()
@@ -863,10 +866,8 @@ pub(super) fn panel_sidebar(
             state.unread_notifications,
             theme,
         ))
-        .children(panel_corners(
-            theme,
-            PanelEdges::INNER.with(PanelEdges::RIGHT, false),
-        ))
+        .child(panel_border(theme, edges))
+        .children(panel_corners(theme, edges))
 }
 
 /// Opens the notifications popover; a dot marks announcements not yet seen.

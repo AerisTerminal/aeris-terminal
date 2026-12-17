@@ -375,9 +375,12 @@ impl PaneGrid<'_> {
                 .panes
                 .get(workspace.active_pane)
                 .is_some_and(|active| active.id == pane_id);
+        let border = chart_border(theme, edges).when(focused, |border| {
+            border.border_color(gpui_color(theme.colors.primary))
+        });
         pane_frame(terminal, workspace_id, pane_id, theme)
             .child(content)
-            .when(focused, |pane| pane.child(panel_focus_border(theme, edges)))
+            .child(border)
             .children(panel_corners(theme, edges))
             .children(quantity_menu)
             .children(indicator_settings_dialog)

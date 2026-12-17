@@ -856,6 +856,7 @@ pub(super) fn drawing_toolbar(
     theme: &AerisTheme,
 ) -> impl IntoElement + use<> {
     let colors = theme.colors;
+    let edges = PanelEdges::INNER.with(PanelEdges::LEFT, false);
     let tools = sidebar
         .menu
         .slots(state)
@@ -912,10 +913,8 @@ pub(super) fn drawing_toolbar(
                 .border_color(gpui_color(colors.border_primary))
                 .child(drawing_favorites_toggle(terminal, sidebar.favorites, theme)),
         )
-        .children(panel_corners(
-            theme,
-            PanelEdges::INNER.with(PanelEdges::LEFT, false),
-        ))
+        .child(panel_border(theme, edges))
+        .children(panel_corners(theme, edges))
 }
 
 const DRAWING_TOOL_MENU_WIDTH: f32 = 264.0;
