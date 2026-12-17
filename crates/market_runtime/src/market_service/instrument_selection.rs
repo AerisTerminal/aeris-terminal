@@ -366,11 +366,13 @@ impl Coordinator<'_> {
                     self.pending_selections
                         .insert(consumer, (client_id, request, provider));
                 }
-                Err(error) => self.publish_selection_outcome(
+                Err(_) => self.publish_selection_outcome(
                     consumer,
                     SelectionOutcome::Failed {
                         generation,
-                        error: SelectionError::DemandRejected(error),
+                        error: SelectionError::CatalogRejected(
+                            ProviderCatalogRejectionReason::DispatchUnavailable,
+                        ),
                     },
                 ),
             }
@@ -1500,7 +1502,7 @@ impl Coordinator<'_> {
         if kind == super::CommandKind::Selection {
             self.fail_pending_selection(
                 consumer_id,
-                SelectionError::DemandRejected(format!("{:?}", rejection.reason)),
+                SelectionError::CatalogRejected(rejection.reason),
             );
             return;
         }
