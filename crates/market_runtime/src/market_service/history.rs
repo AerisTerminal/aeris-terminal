@@ -2044,6 +2044,23 @@ impl Coordinator<'_> {
             .map(|(_, _, viewport)| viewport);
         let current = self.engine.series_snapshot(series);
         let rejoining_current = range.is_none() && was_detached;
+        // The covering endpoint normally retains the live forming tail. An
+        // opaque native fallback is different: a provider-confirmed close at
+        // that very timestamp must supersede it, without losing older pages.
+        let settles_opaque_forming = range.is_none()
+            && self
+                .series
+                .trade(series)
+                .is_some_and(|trade| trade.opaque_forming)
+            && current
+                .as_ref()
+                .filter(|current| current.forming)
+                .and_then(|current| current.bars.last())
+                .is_some_and(|tail| {
+                    snapshot.bars.iter().any(|bar| {
+                        bar.exchange_timestamp_unix_nanos == tail.exchange_timestamp_unix_nanos
+                    })
+                });
         let disjoint_newer = current.as_ref().is_some_and(|current| {
             range.is_some_and(|requested| {
                 requested.start_unix_nanos
@@ -2072,7 +2089,8 @@ impl Coordinator<'_> {
         let reserve_forming_tail = current.as_ref().is_some_and(|current| current.forming)
             && !was_detached
             && !rejoining_current
-            && !disjoint_newer;
+            && !disjoint_newer
+            && !settles_opaque_forming;
         let compacted = compact_history_window(bars, viewport, reserve_forming_tail);
         let detached_from_live = if rejoining_current {
             false
@@ -2089,7 +2107,7 @@ impl Coordinator<'_> {
         }
         Some(PreparedHistoryRepair {
             snapshot,
-            replace_window: detached_from_live || rejoining_current,
+            replace_window: detached_from_live || rejoining_current || settles_opaque_forming,
             detached_from_live,
         })
     }

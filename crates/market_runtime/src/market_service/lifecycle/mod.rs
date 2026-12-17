@@ -405,7 +405,9 @@ impl SeriesLifecycle {
             return;
         };
         trade.dirty = false;
-        trade.buffered.clear();
+        if !trade.opaque_forming {
+            trade.buffered.clear();
+        }
         trade.pending_publications.clear();
         self.state = SeriesState::Recovering {
             reason,

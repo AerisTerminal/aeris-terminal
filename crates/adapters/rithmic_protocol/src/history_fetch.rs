@@ -1205,10 +1205,17 @@ fn split_time_bucket(
     stop: &Arc<AtomicBool>,
 ) -> (Option<FormingBar>, i64) {
     let replay = plan.replay;
-    // The close marker labels the partial's period, not the time of the
-    // last trade it includes. Neither it nor the requested end proves a
-    // safe cutoff for overlapping ticks. Seed from closed sub-bars instead.
-    bars.retain(|bar| bar.exchange_timestamp_unix_nanos < closed_before_unix_nanos);
+    let closed =
+        bars.partition_point(|bar| bar.exchange_timestamp_unix_nanos < closed_before_unix_nanos);
+    let native = bars.get(closed).copied().filter(|bar| {
+        bar.exchange_timestamp_unix_nanos == closed_before_unix_nanos && bar.validate().is_ok()
+    });
+    bars.truncate(closed);
+    let full_seconds_end = replay
+        .range
+        .end_unix_nanos
+        .div_euclid(NANOS_PER_SECOND)
+        .saturating_mul(NANOS_PER_SECOND);
     if closed_before_unix_nanos < replay.range.end_unix_nanos
         && !stop.load(Ordering::Acquire)
         && let Some(sequence) = bars
@@ -1221,12 +1228,16 @@ fn split_time_bucket(
             sequence,
             stop,
         )
+        && (native.is_none() || boundary == full_seconds_end.saturating_sub(1))
     {
         return (Some(forming), boundary);
     }
-    // The boundary is inclusive. Without a forming seed, even a trade at
-    // the first nanosecond of the open bucket has not been accounted for.
-    (None, closed_before_unix_nanos.saturating_sub(1))
+    // The native sample has no last trade marker. Retain it for display but
+    // put the covered boundary before it, so the runtime won't merge blindly.
+    (
+        native.map(|bar| FormingBar { bar, trades: None }),
+        closed_before_unix_nanos.saturating_sub(1),
+    )
 }
 
 /// Rebuilds the currently forming time bar hierarchically from 1-minute and
@@ -1398,37 +1409,32 @@ fn fold_sub_bars_into_forming_bar(
     sub_bars.retain(|(bar, _)| bar.exchange_timestamp_unix_nanos >= bucket_open_unix_nanos);
     sub_bars.sort_unstable_by_key(|(bar, _)| bar.exchange_timestamp_unix_nanos);
     let (first, _) = *sub_bars.first()?;
-    let (last, last_duration_secs) = *sub_bars.last()?;
+    if first.exchange_timestamp_unix_nanos != bucket_open_unix_nanos {
+        return None;
+    }
     let mut bar = MarketBar {
         source_sequence,
         exchange_timestamp_seconds: bucket_open_unix_nanos.div_euclid(NANOS_PER_SECOND),
         exchange_timestamp_unix_nanos: bucket_open_unix_nanos,
-        open: first.open,
-        high: first.high,
-        low: first.low,
-        close: last.close,
         volume: 0,
+        ..first
     };
-    let mut covered_until_unix_nanos = bucket_open_unix_nanos;
-    for (sub, duration_secs) in &sub_bars {
+    let mut next_open = bucket_open_unix_nanos;
+    for (sub, duration_secs) in sub_bars {
+        if sub.exchange_timestamp_unix_nanos != next_open {
+            break; // No provider watermark proves that an intervening hole is empty.
+        }
         bar.high = bar.high.max(sub.high);
         bar.low = bar.low.min(sub.low);
+        bar.close = sub.close;
         bar.volume = bar.volume.checked_add(sub.volume)?;
-        let sub_end = sub
-            .exchange_timestamp_seconds
-            .checked_add(*duration_secs)?
-            .checked_mul(NANOS_PER_SECOND)?
-            .saturating_sub(1);
-        covered_until_unix_nanos = covered_until_unix_nanos.max(sub_end);
+        next_open = next_open.checked_add(duration_secs.checked_mul(NANOS_PER_SECOND)?)?;
     }
-    let last_end = last
-        .exchange_timestamp_seconds
-        .checked_add(last_duration_secs)?
-        .checked_mul(NANOS_PER_SECOND)?
-        .saturating_sub(1);
-    covered_until_unix_nanos = covered_until_unix_nanos.max(last_end);
     bar.validate().ok()?;
-    Some((FormingBar { bar, trades: None }, covered_until_unix_nanos))
+    Some((
+        FormingBar { bar, trades: None },
+        next_open.saturating_sub(1),
+    ))
 }
 
 /// Rebuilds the still-open tick bundle from one-trade history.
@@ -2065,7 +2071,7 @@ mod tests {
     }
 
     #[test]
-    fn hierarchical_sub_bar_folding_builds_exact_forming_candle_and_handoff_boundary() {
+    fn sparse_subbar_replay_fences_only_the_contiguous_prefix() {
         let bucket_open_secs = 1_800_000_000_i64;
         let bucket_open_nanos = bucket_open_secs * NANOS_PER_SECOND;
         let m0 = MarketBar {
@@ -2107,13 +2113,10 @@ mod tests {
         assert_eq!(forming.bar.source_sequence, 99);
         assert_eq!(forming.bar.exchange_timestamp_unix_nanos, bucket_open_nanos);
         assert_eq!(forming.bar.open, 500_000);
-        assert_eq!(forming.bar.high, 502_500);
-        assert_eq!(forming.bar.low, 497_750);
-        assert_eq!(forming.bar.close, 498_250);
-        assert_eq!(forming.bar.volume, 475);
-        assert_eq!(
-            boundary,
-            (bucket_open_secs + 42 * 60 + 36) * NANOS_PER_SECOND - 1
-        );
+        assert_eq!(forming.bar.high, 501_000);
+        assert_eq!(forming.bar.low, 499_500);
+        assert_eq!(forming.bar.close, 500_500);
+        assert_eq!(forming.bar.volume, 120);
+        assert_eq!(boundary, (bucket_open_secs + 60) * NANOS_PER_SECOND - 1);
     }
 }

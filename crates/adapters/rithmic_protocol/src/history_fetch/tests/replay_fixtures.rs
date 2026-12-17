@@ -151,10 +151,13 @@ impl RithmicHistoryTransport for FormingHistoryFixture {
             HistorySeries::Time {
                 bar_type: DecodedTimeBarType::Minute,
                 period: 1,
-            } => vec![
-                fixture_bar(&request, FORMING_OPEN, 1),
-                fixture_bar(&request, FORMING_OPEN + 60, 1),
-            ],
+            } => {
+                let mut bars = vec![fixture_bar(&request, FORMING_OPEN, 1)];
+                if !self.completed_second {
+                    bars.push(fixture_bar(&request, FORMING_OPEN + 60, 1));
+                }
+                bars
+            }
             HistorySeries::Time {
                 bar_type: DecodedTimeBarType::Second,
                 period: 1,
@@ -213,7 +216,7 @@ fn replay_handoff_uses_completed_subbar_end_instead_of_partial_request_end() {
 }
 
 #[test]
-fn replay_handoff_without_seed_leaves_the_first_bucket_instant_to_live() {
+fn failed_forming_reconstruction_preserves_the_native_bar_without_claiming_coverage() {
     let (closed, forming, cutoff) = collect_replay(
         &mut FormingHistoryFixture {
             completed_second: false,
@@ -228,6 +231,12 @@ fn replay_handoff_without_seed_leaves_the_first_bucket_instant_to_live() {
         1,
         "a partial must not pose as a closed candle"
     );
-    assert!(forming.is_none());
+    assert_eq!(
+        forming
+            .expect("native forming bar is retained")
+            .bar
+            .exchange_timestamp_seconds,
+        i64::from(FORMING_OPEN)
+    );
     assert_eq!(cutoff, i64::from(FORMING_OPEN) * NANOS_PER_SECOND - 1);
 }

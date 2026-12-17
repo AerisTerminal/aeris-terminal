@@ -38,6 +38,7 @@ pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) live_session_generation: Option<u64>,
     pub(in crate::market_service) last_trade_sequence: Option<u64>,
     pub(in crate::market_service) history_boundary_unix_nanos: i64,
+    pub(in crate::market_service) opaque_forming: bool,
     pub(in crate::market_service) last_publication_at: Instant,
     pub(in crate::market_service) last_trade_at: Option<Instant>,
     /// Stall recoveries since the last trade; the watchdog waits longer after each.
@@ -142,6 +143,7 @@ impl TradeModel {
             live_session_generation: None,
             last_trade_sequence: None,
             history_boundary_unix_nanos: i64::MIN,
+            opaque_forming: false,
             last_trade_at: None,
             quiet_stall_recoveries: 0,
             history_mode: TradeHistoryMode::Covering,
@@ -159,6 +161,7 @@ impl TradeModel {
         self.live_session_generation = None;
         self.last_trade_sequence = None;
         self.history_boundary_unix_nanos = i64::MIN;
+        self.opaque_forming = false;
         self.last_publication_at = self.clock.monotonic();
         self.last_trade_at = None;
         self.quiet_stall_recoveries = 0;
@@ -185,10 +188,16 @@ impl TradeModel {
     }
 
     pub(in crate::market_service) fn replay_buffered(&mut self) -> Result<(), String> {
-        let buffered = std::mem::take(&mut self.buffered);
-        for trade in &buffered {
-            if self.apply_trade(trade)? {
-                self.dirty = true;
+        let mut buffered = std::mem::take(&mut self.buffered);
+        while let Some(trade) = buffered.pop_front() {
+            match self.apply_trade(&trade) {
+                Ok(changed) => self.dirty |= changed,
+                Err(error) => {
+                    if self.opaque_forming {
+                        self.buffered.append(&mut buffered);
+                    }
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -207,6 +216,7 @@ impl TradeModel {
         self.forming_tail_sequence = None;
         self.bars.clear();
         self.history_boundary_unix_nanos = i64::MIN;
+        self.opaque_forming = false;
         self.live_session_generation = None;
         self.last_trade_sequence = None;
         self.last_publication_at = self.clock.monotonic();
@@ -261,9 +271,17 @@ impl TradeModel {
         self.quantity_scale = quantity_scale;
         self.forming_tail_sequence = forming.as_ref().map(|forming| forming.bar.source_sequence);
         self.bars = working;
-        self.history_boundary_unix_nanos = handoff_boundary_unix_nanos
-            .unwrap_or(last_bar_boundary)
-            .max(last_bar_boundary);
+        // The exact before-open cutoff declares a display-only forming sample.
+        self.opaque_forming = matches!(self.cadence, TradeLiveCadence::Fixed { .. })
+            && forming.is_some()
+            && handoff_boundary_unix_nanos == Some(last_bar_boundary.saturating_sub(1));
+        self.history_boundary_unix_nanos = if self.opaque_forming {
+            handoff_boundary_unix_nanos.unwrap_or(last_bar_boundary)
+        } else {
+            handoff_boundary_unix_nanos
+                .unwrap_or(last_bar_boundary)
+                .max(last_bar_boundary)
+        };
         self.live_session_generation = None;
         self.last_trade_sequence = None;
         self.last_publication_at = self.clock.monotonic();
@@ -472,6 +490,21 @@ impl TradeModel {
         let Some(last) = self.bars.last().copied() else {
             return self.start_live_only_bar(trade, exchange_nanos);
         };
+        if self.opaque_forming {
+            // Keep displaying the native sample, but don't add any uncertain
+            // prints to its possibly overlapping volume. Once it closes,
+            // covering history settles it and the buffered next bucket.
+            if exchange_nanos < last.exchange_timestamp_unix_nanos {
+                return Ok(false);
+            }
+            self.buffer_trade(trade)?;
+            if self.series.period.duration_nanos().is_some_and(|width| {
+                exchange_nanos >= last.exchange_timestamp_unix_nanos.saturating_add(width)
+            }) {
+                return Err("Native forming sample needs a covering close".into());
+            }
+            return Ok(false);
+        }
         let next = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
                 let Some(bar) = self.fixed_trade_bar(last, trade, exchange_nanos, seconds)? else {

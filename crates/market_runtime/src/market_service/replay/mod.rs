@@ -367,6 +367,66 @@ fn replay_handoff_matches_continuous_feed_with_late_seed_overlap() {
     assert_eq!(settled_overlap_replay(&switched), expected);
 }
 
+#[test]
+fn replay_preserves_uncertain_native_prints_until_the_provider_closes_the_bucket() {
+    let (mut boundary, request) = setup_overlap_replay();
+    let mut native = minute_bars(3, 1)[0];
+    native.volume = 5;
+    boundary.coordinator.history_completed(
+        &request.ticket,
+        request.provider_generation,
+        request.range,
+        Ok(HistorySnapshot {
+            price_scale: 2,
+            quantity_scale: 0,
+            bars: minute_bars(0, 3),
+            forming: Some(FormingBar {
+                bar: native,
+                trades: None,
+            }),
+            handoff_boundary_unix_nanos: Some(native.exchange_timestamp_unix_nanos - 1),
+            backwards_exhausted: false,
+        }),
+    );
+    let live = &boundary.series();
+    let next_open = 240_000_000_000;
+    let print = |ordinal, at, price, quantity| {
+        let mut trade = rithmic_trade_for_series(live, ordinal, at);
+        trade.price = price;
+        trade.quantity = quantity;
+        RithmicRealtimeEvent::Trade(1, trade)
+    };
+    boundary.provider_event(print(1, 181_000_000_000, 104, 3));
+    assert_eq!(
+        settled_overlap_replay(&boundary)
+            .last()
+            .expect("native bar")
+            .volume,
+        5
+    );
+    boundary.provider_event(print(2, next_open, 109, 2));
+    boundary.provider_event(print(3, next_open + 1_000_000_000, 111, 4));
+    let recovery = boundary.history_request();
+    let mut history = minute_bars(0, 4);
+    history.last_mut().expect("closed bar").volume = 8;
+    boundary.complete(recovery, history, None);
+    let bars = settled_overlap_replay(&boundary);
+    assert_eq!(
+        bars[3].volume, 8,
+        "only the provider closes the opaque candle"
+    );
+    let live_bar = bars.last().expect("newly formed bar");
+    assert_eq!(
+        (
+            live_bar.exchange_timestamp_unix_nanos,
+            live_bar.open,
+            live_bar.close,
+            live_bar.volume
+        ),
+        (next_open, 109, 111, 6)
+    );
+}
+
 fn setup_overlap_replay() -> (Boundary, HistoryRequest) {
     let mut boundary = Boundary::new();
     boundary.demand(boundary.series(), 1);
