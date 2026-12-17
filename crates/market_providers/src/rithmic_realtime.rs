@@ -323,6 +323,7 @@ impl CatalogDispatchFailure {
 #[derive(Debug, Eq, PartialEq)]
 enum CatalogSearchRequest {
     Symbols(RithmicSymbolSearch),
+    MonthPrefix(RithmicSymbolSearch),
     /// An empty query lists products; their contracts are a later symbol search.
     Products(RithmicProductListing),
 }
@@ -330,13 +331,14 @@ enum CatalogSearchRequest {
 impl CatalogSearchRequest {
     const fn generation(&self) -> NonZeroUsize {
         match self {
-            Self::Symbols(search) => search.generation(),
+            Self::Symbols(search) | Self::MonthPrefix(search) => search.generation(),
             Self::Products(listing) => listing.generation(),
         }
     }
 
     const fn lane(&self) -> SearchLane {
         match self {
+            Self::MonthPrefix(_) => SearchLane::MonthPrefix,
             Self::Symbols(_) => SearchLane::Symbols,
             Self::Products(_) => SearchLane::Listing,
         }
@@ -346,6 +348,7 @@ impl CatalogSearchRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SearchLane {
     Symbols,
+    MonthPrefix,
     Listing,
 }
 
@@ -353,6 +356,7 @@ impl SearchLane {
     const fn name(self) -> &'static str {
         match self {
             Self::Symbols => "symbols",
+            Self::MonthPrefix => "month prefix",
             Self::Listing => "listing",
         }
     }
@@ -376,6 +380,21 @@ struct SentSearch {
 }
 
 impl SentSearch {
+    fn contracts(&self, results: Vec<SymbolSearchResult>) -> Vec<ProviderInstrumentSummary> {
+        let mut rows: Vec<_> = results.into_iter().map(contract_summary).collect();
+        if self.lane == SearchLane::MonthPrefix {
+            rows.retain(|row| {
+                row.kind == ProviderInstrumentKind::Instrument
+                    && row.symbol.strip_prefix(&self.query).is_some_and(|year| {
+                        !year.is_empty() && year.bytes().all(|b| b.is_ascii_digit())
+                    })
+            });
+        }
+        rows.sort_by(front_month_first);
+        rows.truncate(self.maximum_results);
+        rows
+    }
+
     fn log_answered(&self, results: usize) {
         diagnostic!(
             "Aeris Rithmic catalog {} search answered in {} ms with {results} results",
@@ -465,6 +484,26 @@ impl CatalogCommands {
         Ok(wire)
     }
 
+    // Rithmic EQUALS accepts a product root or a full symbol, not a partial
+    // month code. Never shorten a product that is itself listed (e.g. MNQ).
+    fn month_prefix_root<'a>(&self, query: &'a str) -> Option<&'a str> {
+        let (month, root) = query.as_bytes().split_last()?;
+        if root.is_empty() || !b"FGHJKMNQUVXZ".contains(month) {
+            return None;
+        }
+        let root = query.get(..root.len())?;
+        let products = self
+            .disk_cache
+            .as_ref()?
+            .products_or_core_seed(unix_now_secs());
+        let listed = |code: &str| {
+            products
+                .iter()
+                .any(|p| p.product_code.eq_ignore_ascii_case(code))
+        };
+        (listed(root) && !listed(query)).then_some(root)
+    }
+
     fn search_request(
         &mut self,
         search: &SearchProviderInstruments,
@@ -477,22 +516,33 @@ impl CatalogCommands {
                 .map(CatalogSearchRequest::Products)
                 .map_err(|_| CatalogDispatchFailure::InvalidRequest);
         }
-        // Rithmic symbols are upper case and the search matches them exactly.
+        let query = search.query.trim().to_ascii_uppercase();
+        let root = self.month_prefix_root(&query);
+        // Fetch the whole bounded root before narrowing by month. The nearest
+        // matches can occur after the caller's limit in the wire response.
         // Aeris charts Rithmic futures only; filtering at the provider keeps a
         // broad query's options and strategies from filling the bounded result
         // set ahead of the futures contracts.
         RithmicSymbolSearch::try_new(
             wire,
-            search.query.to_ascii_uppercase(),
+            root.unwrap_or(&query),
             SymbolSearchCollectionRequest {
                 exchange: search.exchange.clone(),
                 product_code: None,
-                maximum_results,
+                maximum_results: if root.is_some() {
+                    nonzero(MAXIMUM_RITHMIC_SEARCH_RESULTS)
+                } else {
+                    maximum_results
+                },
             },
             Some(InstrumentType::Future),
             SearchPattern::Equals,
         )
-        .map(CatalogSearchRequest::Symbols)
+        .map(if root.is_some() {
+            CatalogSearchRequest::MonthPrefix
+        } else {
+            CatalogSearchRequest::Symbols
+        })
         .map_err(|_| CatalogDispatchFailure::InvalidRequest)
     }
 
@@ -1318,7 +1368,7 @@ fn send_search(
     let (wire, lane) = (request.generation(), request.lane());
     let sent = Instant::now();
     match request {
-        CatalogSearchRequest::Symbols(request) => {
+        CatalogSearchRequest::Symbols(request) | CatalogSearchRequest::MonthPrefix(request) => {
             session.search_symbols(session_generation, request)
         }
         CatalogSearchRequest::Products(request) => {
@@ -1587,12 +1637,7 @@ fn publish_catalog_callback(
             ..
         } => {
             let search = commands.search_completed(search_generation)?;
-            let mut instruments = symbols
-                .results
-                .into_iter()
-                .map(contract_summary)
-                .collect::<Vec<_>>();
-            instruments.sort_by(front_month_first);
+            let instruments = search.contracts(symbols.results);
             search.log_answered(instruments.len());
             cache_search_results(commands, &search, &instruments);
             publish_search_result(
@@ -4091,6 +4136,52 @@ mod tests {
         );
         let next = issue_search(&mut commands, &search_control(41, 2, "MNQ"));
         assert!(next > searched, "wire generations never repeat");
+    }
+
+    #[test]
+    fn month_prefix_search_keeps_the_matching_dated_contracts_selectable() {
+        let session = RecordingSession::on(1);
+        let (publications, published) = publications(1);
+        let mut commands = CatalogCommands {
+            disk_cache: Some(super::RithmicCatalogCache::with_path(None)),
+            ..CatalogCommands::default()
+        };
+        let mut search = search_control(41, 1, "nqh");
+        search.maximum_results = 2;
+        submit(&session, &publications, &mut commands, search);
+        let sent = session.take();
+        assert_eq!(commands_of(&sent), [&symbols("NQ")]);
+        complete_search(
+            &publications,
+            &mut commands,
+            sent[0].0,
+            found(&[
+                ("NQ", "CME", "NQ", Some("20270319")),
+                ("NQZ6", "CME", "NQ", Some("20261218")),
+                ("NQH8", "CME", "NQ", Some("20280317")),
+                ("NQH7", "CME", "NQ", Some("20270319")),
+                ("NQH7", "CME-Delayed", "NQ", Some("20270319")),
+            ]),
+        );
+        let result = search_result(published.recv().expect("prefix reply"));
+        assert_eq!(
+            result
+                .instruments
+                .iter()
+                .map(|row| row.symbol.as_str())
+                .collect::<Vec<_>>(),
+            ["NQH7", "NQH8"]
+        );
+        commands
+            .selection_request(&selection_control(41, 2, 1, "NQH7"))
+            .expect("retained search");
+        submit(
+            &session,
+            &publications,
+            &mut commands,
+            search_control(41, 2, "NQH7"),
+        );
+        assert_eq!(commands_of(&session.take()), [&symbols("NQH7")]);
     }
 
     #[test]
