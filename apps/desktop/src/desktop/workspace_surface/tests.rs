@@ -1529,8 +1529,6 @@ mod instrument_drawings {
                         product,
                         interval: ChartInterval::Minute1,
                         restored_viewport: None,
-                        subscription_id: "drawings_test".into(),
-                        worker_label: "drawings_test".into(),
                     },
                     worker,
                 ),

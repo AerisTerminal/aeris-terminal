@@ -30,7 +30,7 @@ pub(super) struct DesktopLifecycle {
     services: aeris_desktop::services::DesktopServices,
     instance_lock: Option<Arc<aeris_platform_runtime::InstanceLock>>,
     #[cfg(test)]
-    fixture_without_trading_bridge: bool,
+    is_test_fixture: bool,
 }
 
 impl DesktopLifecycle {
@@ -48,7 +48,7 @@ impl DesktopLifecycle {
             services,
             instance_lock: Some(instance_lock),
             #[cfg(test)]
-            fixture_without_trading_bridge: false,
+            is_test_fixture: false,
         }
     }
 
@@ -73,7 +73,7 @@ impl DesktopLifecycle {
                 Arc::new(aeris_trading_runtime::clock::SystemClock::default()),
             ),
             instance_lock: None,
-            fixture_without_trading_bridge: true,
+            is_test_fixture: true,
         }
     }
 
@@ -87,8 +87,8 @@ impl DesktopLifecycle {
     }
 
     #[cfg(test)]
-    pub(super) fn fixture_without_trading_bridge(&self) -> bool {
-        self.fixture_without_trading_bridge
+    pub(super) fn is_test_fixture(&self) -> bool {
+        self.is_test_fixture
     }
 
     pub(super) fn trading(&self) -> &aeris_trading_runtime::TradingService {

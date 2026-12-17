@@ -655,13 +655,10 @@ fn worker_endpoint_with_wake(
     interval: ChartInterval,
     (restored_viewport, initial_generation): (Option<(i64, i64)>, u64),
 ) -> (WorkspaceMarketPane, EndpointRecord) {
-    let (subscription_id, worker_label) = runtime_presentation(product.provider.as_str());
     let startup = MarketWorkerStartup {
         product: product.clone(),
         interval,
         restored_viewport,
-        subscription_id,
-        worker_label,
     };
     let (message_tx, message_rx) =
         market_projection_channel(NonZeroUsize::new(MESSAGE_CAPACITY).unwrap_or(NonZeroUsize::MIN));
@@ -849,13 +846,6 @@ pub(crate) fn refreshed_descriptor(
         }
     }
     Some(descriptor)
-}
-
-pub(crate) fn runtime_presentation(provider: &str) -> (String, String) {
-    (
-        format!("desktop_runtime_{provider}_bars"),
-        format!("{} market runtime", provider_display_name(provider)),
-    )
 }
 
 mod replay_conversion;
@@ -1224,9 +1214,9 @@ mod tests {
                 false,
             )),
         };
-        runtime::deliver_runtime_series_publication(&record.endpoint, snapshot(2), 10)
+        runtime::deliver_runtime_projection(&record.endpoint, snapshot(2), 10)
             .expect("retired snapshot is ignored");
-        runtime::deliver_runtime_series_publication(&record.endpoint, snapshot(3), 11)
+        runtime::deliver_runtime_projection(&record.endpoint, snapshot(3), 11)
             .expect("current snapshot is queued");
         let tail = Fenced {
             epoch,
@@ -1243,7 +1233,7 @@ mod tests {
                 SeriesTailOperation::Append,
             )),
         };
-        runtime::deliver_runtime_series_publication(&record.endpoint, tail, 12)
+        runtime::deliver_runtime_projection(&record.endpoint, tail, 12)
             .expect("current tail is queued after snapshot");
         let (messages, disconnected) = pane.worker.drain_messages();
         assert!(!disconnected);
@@ -2185,7 +2175,7 @@ mod tests {
             )
         };
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::SeriesSnapshot(snapshot(4, 2))),
                 1_000_000_000,
@@ -2196,7 +2186,7 @@ mod tests {
         // publication rejection rather than a second model in this worker.
         for superseded in [snapshot(1, 2), snapshot(4, 1)] {
             assert_eq!(
-                runtime::deliver_runtime_series_publication(
+                runtime::deliver_runtime_projection(
                     &endpoint,
                     fenced_event(MarketRuntimeEvent::SeriesSnapshot(superseded)),
                     1_000_000_000,
@@ -2531,7 +2521,7 @@ mod tests {
             false,
         );
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::SeriesSnapshot(snapshot)),
                 1_000_000_000,
@@ -2556,7 +2546,7 @@ mod tests {
             SeriesTailOperation::Append,
         );
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::SeriesUpdate(skipped_tail)),
                 1_000_000_000,
@@ -2598,7 +2588,7 @@ mod tests {
         let endpoint = series_endpoint(sender, 1, 1);
 
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::SeriesSnapshot(runtime_snapshot(
                     PublicationSource {
@@ -2618,7 +2608,7 @@ mod tests {
         );
         for sequence in 2..=BURST {
             assert_eq!(
-                runtime::deliver_runtime_series_publication(
+                runtime::deliver_runtime_projection(
                     &endpoint,
                     fenced_event(MarketRuntimeEvent::SeriesUpdate(runtime_update(
                         PublicationSource {
@@ -2772,7 +2762,7 @@ mod tests {
         let (sender, receiver) = market_projection_channel(NonZeroUsize::MIN);
         let endpoint = series_endpoint(sender, 1, 7);
 
-        runtime::deliver_runtime_series_publication(
+        runtime::deliver_runtime_projection(
             &endpoint,
             fenced_event(MarketRuntimeEvent::SeriesSnapshot(snapshot)),
             1_000_000_000,
@@ -3028,7 +3018,7 @@ mod tests {
         );
         let (sender, receiver) = market_projection_channel(NonZeroUsize::new(2).expect("capacity"));
         let endpoint = series_endpoint(sender, 1, 7);
-        runtime::deliver_runtime_series_publication(
+        runtime::deliver_runtime_projection(
             &endpoint,
             fenced_event(MarketRuntimeEvent::SeriesSnapshot(snapshot)),
             1_000_000_000,
@@ -3102,7 +3092,7 @@ mod tests {
             market_projection_channel(NonZeroUsize::new(4).expect("nonzero fixture value"));
         let endpoint = series_endpoint(sender, 1, 1);
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(snapshot(9, 12, 12)),
                 1_000_000_000,
@@ -3111,7 +3101,7 @@ mod tests {
         );
 
         assert_eq!(
-            runtime::deliver_runtime_series_publication(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(snapshot(1, 1, 1)),
                 1_000_000_000,
@@ -3486,9 +3476,10 @@ mod tests {
         let endpoint = series_endpoint(sender, 1, 1);
         let snapshot = mnq_top_of_book_snapshot(&product);
         let deliver = |snapshot| {
-            runtime::deliver_runtime_order_book(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::OrderBookSnapshot(snapshot)),
+                0,
             )
         };
         let mut future = snapshot.clone();
@@ -3563,9 +3554,10 @@ mod tests {
         };
         let endpoint = series_endpoint(sender, 1, 2);
         let deliver = |update| {
-            runtime::deliver_runtime_trade_tape(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::TradeTapeUpdate(update)),
+                0,
             )
         };
         let mut future = update(3, 10);
@@ -3603,9 +3595,10 @@ mod tests {
                 study_ids: vec![],
             };
         let deliver = |removed| {
-            runtime::deliver_runtime_study(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::StudyRemoved(removed)),
+                0,
             )
         };
         assert_eq!(
@@ -3620,7 +3613,7 @@ mod tests {
         assert_eq!(deliver(removed(1, None)), Ok(()));
         assert_eq!(deliver(removed(1, Some(2))), Ok(()));
         assert_eq!(
-            runtime::deliver_runtime_study(
+            runtime::deliver_runtime_projection(
                 &endpoint,
                 fenced_event(MarketRuntimeEvent::StudyOutputsInvalidated(
                     aeris_market_runtime::MarketStudyOutputsInvalidated {
@@ -3631,6 +3624,7 @@ mod tests {
                         study_ids: vec![],
                     },
                 )),
+                0,
             ),
             Ok(())
         );
@@ -3732,7 +3726,7 @@ mod tests {
     }
 
     #[test]
-    fn hyperliquid_publication_uses_hyperliquid_worker_identity() {
+    fn hyperliquid_publication_keeps_provider_identity_selection_and_receipt_time() {
         let product = fixture_public_crypto();
         let snapshot = runtime_snapshot(
             PublicationSource {
@@ -3763,7 +3757,7 @@ mod tests {
             generation: MarketGenerationId(NonZeroU64::new(8).expect("generation")),
             ..snapshot
         };
-        runtime::deliver_runtime_series_publication(
+        runtime::deliver_runtime_projection(
             &endpoint,
             fenced_event(MarketRuntimeEvent::SeriesSnapshot(snapshot)),
             1_000_000_000,
@@ -3774,42 +3768,20 @@ mod tests {
         assert!(!disconnected);
         assert!(matches!(
             messages.as_slice(),
-            [PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection { event: Fenced {
+            [PaneProjectionEvent::RuntimeProjection(aeris_desktop::market_worker::RuntimeProjection { received_unix_nanos: Some(1_000_000_000), event: Fenced {
                     value: MarketRuntimeEvent::SeriesSnapshot(snapshot),
                     ..
                 }, .. })] if snapshot.snapshot.series.provider_id == "hyperliquid"
                 && snapshot.generation.0.get() == 8
         ));
-        let PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection { event, .. },
-        ) = &messages[0]
-        else {
-            panic!("canonical snapshot");
-        };
-        let MarketRuntimeEvent::SeriesSnapshot(snapshot) = &event.value else {
-            panic!("canonical snapshot");
-        };
-        let (subscription_id, worker_label) =
-            runtime_presentation(&snapshot.snapshot.series.provider_id);
-        assert_eq!(subscription_id, "desktop_runtime_hyperliquid_bars");
-        assert_eq!(worker_label, "Hyperliquid market runtime");
     }
 
     #[test]
-    fn runtime_presentation_uses_descriptor_and_never_labels_unknown_provider_as_another() {
+    fn provider_display_name_preserves_known_and_unknown_identity() {
+        assert_eq!(runtime_provider_display_name("hyperliquid"), "Hyperliquid");
         assert_eq!(
-            runtime_presentation("hyperliquid"),
-            (
-                "desktop_runtime_hyperliquid_bars".to_string(),
-                "Hyperliquid market runtime".to_string()
-            )
-        );
-        assert_eq!(
-            runtime_presentation("fixture-venue"),
-            (
-                "desktop_runtime_fixture-venue_bars".to_string(),
-                "fixture-venue market runtime".to_string()
-            )
+            runtime_provider_display_name("fixture-venue"),
+            "fixture-venue"
         );
     }
 

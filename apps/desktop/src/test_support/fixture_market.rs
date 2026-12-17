@@ -12,7 +12,6 @@ use crate::market_worker::{
     MarketPublicationGeneration, MarketWorkerBootstrap, MarketWorkerPublication,
 };
 
-const SUBSCRIPTION_ID: &str = "desktop_fixture_market_bars";
 const MODEL_ITEM_CAPACITY: usize = 600;
 
 pub struct FixtureMarketWorker {
@@ -85,9 +84,7 @@ impl FixtureMarketWorker {
         };
         Ok(MarketWorkerBootstrap {
             snapshot: decoded_snapshot,
-            subscription_id: SUBSCRIPTION_ID.to_string(),
             generation: publication.generation,
-            worker_label: "deterministic fixture · disconnected".to_string(),
         })
     }
 
@@ -130,9 +127,6 @@ impl FixtureMarketWorker {
                 first,
                 last,
             ),
-            subscription_id: SUBSCRIPTION_ID.to_string(),
-            worker_label: "deterministic fixture · disconnected".to_string(),
-            ui_diagnostics: None,
         })
     }
 }
@@ -149,8 +143,6 @@ mod tests {
         let mut market = FixtureMarketWorker::default();
         let first = market.publish_snapshot(2).expect("first snapshot");
         assert_eq!(first.generation.retained_items(), 2);
-        assert_eq!(first.subscription_id, "desktop_fixture_market_bars");
-        assert!(first.worker_label.contains("disconnected"));
         let next = market.publish_snapshot(3).expect("next snapshot");
         assert_eq!(next.generation.retained_items(), 3);
         assert!(

@@ -265,13 +265,17 @@ impl TerminalApp {
         lifecycle: &DesktopLifecycle,
         dirty: &Arc<DirtySet>,
     ) -> Option<WorkspaceLayoutPersistence> {
+        // GPUI fixtures drive the same restoration path without a background writer.
+        #[cfg(test)]
+        if lifecycle.is_test_fixture() {
+            return None;
+        }
         // A document written by a newer version opens read-only: no writer starts and
         // nothing the user changes this session can overwrite it.
-        (init.workspace_shell == WorkspaceShellKind::Tabs
-            && !matches!(
-                init.restore_outcome,
-                local_state::RestoreOutcome::NewerVersion { .. }
-            ))
+        (!matches!(
+            init.restore_outcome,
+            local_state::RestoreOutcome::NewerVersion { .. }
+        ))
         .then(|| {
             WorkspaceLayoutPersistence::new(
                 init.workspace_document.clone(),
@@ -329,9 +333,6 @@ impl TerminalApp {
             screener_scans: init.workspace_document.screener_scans.clone(),
             market_recording: recording.saved_state(),
         };
-        // Only the tabbed shell owns the workspace document the choice is saved in.
-        let records_market = init.workspace_shell == WorkspaceShellKind::Tabs;
-
         let trading_store = start_trading_store(&lifecycle, frames.dirty(), cx);
         let restore_outcome = init.restore_outcome;
         let (updater, download_offer) = start_update_clients();
@@ -367,9 +368,7 @@ impl TerminalApp {
             community_update_task: None,
             recording,
         };
-        if records_market {
-            terminal.start_market_recording();
-        }
+        terminal.start_market_recording();
         terminal.post_workspace_restore_notice(&restore_outcome, cx);
         terminal
     }
@@ -3946,7 +3945,7 @@ fn start_trading_store(
     // subscription thread. UI fixtures use an empty store; the bridge and its
     // owner lifecycle are exercised by trading_store's dedicated tests.
     #[cfg(test)]
-    if lifecycle.fixture_without_trading_bridge() {
+    if lifecycle.is_test_fixture() {
         return store;
     }
     let service = lifecycle.trading().clone();

@@ -279,9 +279,6 @@ fn workspace_surface_from_initialization(init: WorkspaceSurfaceInitialization) -
         chart_failure: init.startup.chart_failure,
         provider_failure_detail: None,
         theme: init.theme,
-        replay_label: init.startup.replay_label,
-        worker_label: init.startup.worker_label,
-        subscription_id: init.startup.subscription_id,
         market_worker: init.market_worker,
         lifecycle: init.lifecycle,
         #[cfg(feature = "diagnostics")]
@@ -2163,24 +2160,19 @@ impl WorkspaceSurface {
 
     pub(super) fn apply_publication(
         &mut self,
-        publication: MarketWorkerPublication,
+        update: ReplayStreamUpdate,
+        selection_generation: u64,
+        ui_diagnostics: Option<PendingUiDiagnostics>,
         cx: &mut Context<Self>,
     ) {
         if !self
             .chart_pane_controller
-            .accept_publication(publication.generation.selection_generation())
+            .accept_publication(selection_generation)
         {
             return;
         }
         #[cfg(feature = "diagnostics")]
-        self.record_live_evidence_publication(&publication.update);
-        let MarketWorkerPublication {
-            update,
-            generation,
-            subscription_id,
-            worker_label,
-            ui_diagnostics,
-        } = publication;
+        self.record_live_evidence_publication(&update);
         if let (Some(chart), ReplayStreamUpdate::Snapshot(snapshot), Some(name)) =
             (&self.chart, &update, &self.provider_display_name)
         {
@@ -2189,10 +2181,6 @@ impl WorkspaceSurface {
                 chart_cx.notify();
             });
         }
-        self.worker_label = worker_label;
-        self.subscription_id = subscription_id;
-        self.replay_label =
-            generation_status(&self.worker_label, &self.subscription_id, generation);
         // A switch that has been committed but not yet drawn keeps the previous
         // chart on screen. That chart belongs to the previous series, so the
         // replacement's incremental updates must not reach it; only its covering
@@ -2274,23 +2262,6 @@ impl WorkspaceSurface {
         }
     }
 
-    fn runtime_publication_generation(update: &ReplayStreamUpdate) -> MarketPublicationGeneration {
-        match update {
-            ReplayStreamUpdate::Snapshot(snapshot) => {
-                MarketPublicationGeneration::from_snapshot(snapshot)
-            }
-            ReplayStreamUpdate::Tail(tail) => {
-                let sequence = tail.item().value().source_sequence;
-                MarketPublicationGeneration::from_tail(
-                    tail.publication_generation(),
-                    0,
-                    sequence,
-                    sequence,
-                )
-            }
-            ReplayStreamUpdate::Delta(_) => unreachable!("runtime publishes snapshots or tails"),
-        }
-    }
     fn apply_runtime_series_publication(
         &mut self,
         event: aeris_market_runtime::MarketConsumerEvent,
@@ -2298,7 +2269,7 @@ impl WorkspaceSurface {
         cx: &mut Context<Self>,
     ) {
         use aeris_market_runtime::MarketRuntimeEvent;
-        let (generation, provider, update) = match event.value {
+        let (generation, update) = match event.value {
             MarketRuntimeEvent::SeriesSnapshot(snapshot) => {
                 let generation = snapshot.generation.0.get();
                 if !self.chart_pane_controller.accept_publication(generation) {
@@ -2307,25 +2278,23 @@ impl WorkspaceSurface {
                 let Some(descriptor) = self.descriptor.as_ref() else {
                     return;
                 };
-                let provider = snapshot.snapshot.series.provider_id.clone();
                 let replay = engine_market_worker::replay_runtime_snapshot(
                     &snapshot,
                     descriptor,
                     received_unix_nanos,
                 )
                 .map(ReplayStreamUpdate::Snapshot);
-                (generation, provider, replay)
+                (generation, replay)
             }
             MarketRuntimeEvent::SeriesUpdate(tail) => {
                 let generation = tail.generation.0.get();
                 if !self.chart_pane_controller.accept_publication(generation) {
                     return;
                 }
-                let provider = tail.series.provider_id.clone();
                 let replay =
                     engine_market_worker::replay_runtime_tail_update(&tail, received_unix_nanos)
                         .map(ReplayStreamUpdate::Tail);
-                (generation, provider, replay)
+                (generation, replay)
             }
             _ => {
                 diagnostic!("Aeris pane received an unexpected runtime bar event");
@@ -2339,18 +2308,7 @@ impl WorkspaceSurface {
                 return;
             }
         };
-        let evidence = Self::runtime_publication_generation(&update);
-        let (subscription_id, worker_label) = engine_market_worker::runtime_presentation(&provider);
-        self.apply_publication(
-            MarketWorkerPublication {
-                update,
-                generation: evidence.with_selection_generation(generation),
-                subscription_id,
-                worker_label,
-                ui_diagnostics: None,
-            },
-            cx,
-        );
+        self.apply_publication(update, generation, None, cx);
     }
 
     /// Holds a publication's diagnostics until the frame that presents it; a newer
@@ -2436,19 +2394,7 @@ impl WorkspaceSurface {
                 return;
             }
         };
-        let (subscription_id, worker_label) =
-            engine_market_worker::runtime_presentation(&snapshot.snapshot.series.provider_id);
-        self.apply_recovery(
-            request_id,
-            Ok(Box::new(MarketWorkerBootstrap {
-                generation: MarketPublicationGeneration::from_snapshot(&replay)
-                    .with_selection_generation(generation),
-                snapshot: replay,
-                subscription_id,
-                worker_label,
-            })),
-            cx,
-        );
+        self.apply_recovery(request_id, Ok(replay), cx);
     }
 
     fn report_recovery_failure(&mut self, request_id: u64, error: &str, cx: &mut Context<Self>) {
@@ -2470,11 +2416,11 @@ impl WorkspaceSurface {
     fn apply_recovery(
         &mut self,
         request_id: u64,
-        result: Result<Box<MarketWorkerBootstrap>, MarketRecoveryFailure>,
+        result: Result<aeris_chart_integration::feed::ReplaySnapshot, MarketRecoveryFailure>,
         cx: &mut Context<Self>,
     ) {
-        let bootstrap = match result {
-            Ok(bootstrap) => bootstrap,
+        let snapshot = match result {
+            Ok(snapshot) => snapshot,
             // The replacement request or selection delivers its own covering snapshot, which
             // replaces this chart; retrying or reporting the retired request would be wrong.
             Err(MarketRecoveryFailure::Superseded) => return,
@@ -2492,17 +2438,12 @@ impl WorkspaceSurface {
             return;
         };
         let install = chart.update(cx, |chart, chart_cx| {
-            let installed = chart.install_replay_recovery(request_id, &bootstrap.snapshot);
+            let installed = chart.install_replay_recovery(request_id, &snapshot);
             chart_cx.notify();
             installed
         });
         match install {
             Ok(true) => {
-                self.replay_label = generation_status(
-                    &self.worker_label,
-                    &bootstrap.subscription_id,
-                    bootstrap.generation,
-                );
                 self.apply_market_state_message(
                     ChartState::Ready,
                     "market snapshot is current",

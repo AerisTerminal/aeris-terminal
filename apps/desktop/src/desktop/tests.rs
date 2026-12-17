@@ -74,13 +74,11 @@ fn every_desktop_window_opens_maximized_and_restores_to_its_default_size(
 ) {
     let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     cx.update(|cx| {
-        for window_index in [0, 1] {
-            let options = super::desktop_window_options(window_index, cx);
-            let Some(gpui::WindowBounds::Maximized(restore)) = options.window_bounds else {
-                panic!("window {window_index} must open maximized");
-            };
-            assert_eq!(restore.size, size(px(1280.0), px(820.0)));
-        }
+        let options = super::desktop_window_options(cx);
+        let Some(gpui::WindowBounds::Maximized(restore)) = options.window_bounds else {
+            panic!("the workspace window must open maximized");
+        };
+        assert_eq!(restore.size, size(px(1280.0), px(820.0)));
     });
 }
 
@@ -536,8 +534,6 @@ mod timeframe_input {
                         product,
                         interval: ChartInterval::Minute1,
                         restored_viewport: None,
-                        subscription_id: "timeframe_test".into(),
-                        worker_label: "timeframe_test".into(),
                     },
                     worker,
                 ),
@@ -1290,19 +1286,9 @@ mod timeframe_input {
         cx.update(|_, cx| {
             surface.update(cx, |surface, cx| {
                 surface.apply_publication(
-                    aeris_desktop::market_worker::MarketWorkerPublication {
-                        update: aeris_chart_integration::feed::ReplayStreamUpdate::Snapshot(
-                            snapshot,
-                        ),
-                        generation:
-                            aeris_desktop::market_worker::MarketPublicationGeneration::from_tail(
-                                1, 8, 1, 8,
-                            )
-                            .with_selection_generation(selection_generation),
-                        subscription_id: "timeframe_test".into(),
-                        worker_label: "timeframe_test".into(),
-                        ui_diagnostics: None,
-                    },
+                    ReplayStreamUpdate::Snapshot(snapshot),
+                    selection_generation,
+                    None,
                     cx,
                 );
             });
@@ -1402,20 +1388,29 @@ mod timeframe_input {
                 cx,
             )
             .expect("the registry shortcuts bind");
-            let terminal = terminal_root(
-                (
-                    MarketWorkerStartup {
+            let mut state = local_state::default_workspace();
+            state.saved_layouts.clear();
+            state.workspace_tabs[0].saved_layout_id = 0;
+            let terminal = workspace_tabs_root(
+                vec![engine_market_worker::WorkspaceMarketPane {
+                    workspace_id: 1,
+                    pane_id: 1,
+                    consumer_id: 1,
+                    startup: MarketWorkerStartup {
                         product,
                         interval: ChartInterval::Minute1,
                         restored_viewport: None,
-                        subscription_id: "timeframe_test".into(),
-                        worker_label: "timeframe_test".into(),
                     },
                     worker,
-                ),
+                }],
+                WorkspaceTabsRestore {
+                    chart_chrome: chart_chrome::ChartChromePreferences::default(),
+                    state: &state,
+                    notice: None,
+                    restore_outcome: local_state::RestoreOutcome::Restored,
+                },
                 factory,
                 &lifecycle,
-                chart_chrome::ChartChromePreferences::default(),
                 window,
                 cx,
             );

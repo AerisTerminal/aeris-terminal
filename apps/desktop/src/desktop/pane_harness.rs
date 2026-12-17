@@ -373,8 +373,6 @@ impl PaneHarness {
                 product,
                 interval,
                 restored_viewport: None,
-                subscription_id: "desktop_fixture_market_bars".into(),
-                worker_label: "disconnected fixture".into(),
             };
             let pane = workspace_surface_entity(
                 (startup, worker),
@@ -2816,15 +2814,23 @@ fn pane_harness_bar_publications_reject_retired_selection(cx: &mut TestAppContex
         assert_eq!(pane.poll_market_worker(cx), 1);
         assert_ne!(pane.chart.as_ref().map(Entity::entity_id), Some(original));
     });
-    let current_label = cx.read(|cx| harness.pane.read(cx).replay_label.clone());
-    publish_retired_bar(&harness, &product);
-    harness.pane.update(cx, |pane, cx| {
-        assert_eq!(pane.poll_market_worker(cx), 1);
-        assert_eq!(pane.replay_label, current_label);
-    });
+    assert_retired_bar_is_ignored(&harness, &product, cx);
 }
 
-fn publish_retired_bar(harness: &PaneHarness, product: &InstallProviderInstrument) {
+fn assert_retired_bar_is_ignored(
+    harness: &PaneHarness,
+    product: &InstallProviderInstrument,
+    cx: &mut VisualTestContext,
+) {
+    let current_chart = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .chart
+            .clone()
+            .expect("replacement chart")
+    });
+    let before = cx.read(|cx| current_chart.read(cx).replay_bridge_metrics());
     let stale_delta = harness.market_events.update(
         &FixtureSeries {
             series: engine_market_worker::series_key(product, ChartInterval::Minute1)
@@ -2858,6 +2864,14 @@ fn publish_retired_bar(harness: &PaneHarness, product: &InstallProviderInstrumen
             },
         ))
         .expect("retired update");
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+        assert_eq!(
+            pane.chart.as_ref().map(Entity::entity_id),
+            Some(current_chart.entity_id())
+        );
+        assert_eq!(current_chart.read(cx).replay_bridge_metrics(), before);
+    });
 }
 
 fn check_snapshot_switch_order(order: [u8; 3], cx: &mut TestAppContext) {
@@ -7001,14 +7015,7 @@ fn pane_harness_smoke_disconnected_fixture_renders_pane(cx: &mut TestAppContext)
             "fixture snapshot creates the real chart"
         );
         assert_eq!(pane.chart_state, ChartState::Ready);
-        assert_eq!(
-            (pane.subscription_id.as_str(), pane.worker_label.as_str()),
-            (
-                "desktop_runtime_hyperliquid_bars",
-                "Hyperliquid market runtime"
-            ),
-            "canonical fixture bars use the runtime's projection identity"
-        );
+        assert_eq!(pane.provider_display_name.as_deref(), Some("Hyperliquid"));
     });
 }
 

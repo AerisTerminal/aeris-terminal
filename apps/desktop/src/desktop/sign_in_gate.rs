@@ -509,7 +509,7 @@ fn finish_signed_in_start(
             if let Err(error) = gate_window.update(cx, |_, window, _| window.remove_window()) {
                 diagnostic!("Aeris sign-in window could not close: {error}");
             }
-            mount_desktop(configured, lifecycle, None, cx);
+            mount_desktop(configured, lifecycle, cx);
         }
         Err(_) if closing => {
             let shutdown = state.shutdown(None, cx);

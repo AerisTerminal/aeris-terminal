@@ -1947,68 +1947,6 @@ fn start_page_tab(
         .into_any_element()
 }
 
-pub(super) fn terminal_root(
-    market: (MarketWorkerStartup, MarketDataWorker),
-    workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
-    lifecycle: &DesktopLifecycle,
-    chart_chrome: chart_chrome::ChartChromePreferences,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<TerminalApp> {
-    let surface = workspace_surface_entity(
-        market,
-        lifecycle,
-        chart_chrome,
-        WorkspaceSurfaceRestore::default(),
-        window,
-        cx,
-    );
-    terminal_shell_root(
-        TerminalShellInit {
-            workspaces: vec![WorkspaceTab {
-                id: 1,
-                label: layout_library::untitled_layout_name().to_string(),
-                saved_layout_id: 0,
-                autosaved_snapshot: None,
-                panes: vec![WorkspacePane {
-                    id: 1,
-                    consumer_id: 1,
-                    surface,
-                }],
-                active_pane: 0,
-                layout: AerisChartWorkspace::new(1, CHART_PANE_CAPACITY)
-                    .expect("startup pane identity 1 is a valid chart workspace root"),
-                maximized_pane: None,
-                swallow_pane_mouse_up: false,
-                page: market_screener::AppView::Terminal,
-                generation: 1,
-                focus: cx.focus_handle(),
-                chart_sync: chart_sync::ChartSync::default(),
-                panes_with_bars: 0,
-            }],
-            active_workspace_id: Some(1),
-            // The window shell never starts the workspace writer; the seed is inert.
-            workspace_document: local_state::default_workspace(),
-            workspace_factory,
-            workspace_shell: WorkspaceShellKind::Window,
-            chart_chrome,
-            templates: saved_workspace::SavedWorkspaceTemplates {
-                chart_settings: Vec::new(),
-                drawings: Vec::new(),
-                drawing_tool_defaults: Vec::new(),
-                indicators: Vec::new(),
-            },
-            watchlist_entries: Vec::new(),
-            saved_layouts: Vec::new(),
-            workspace_notice: None,
-            restore_outcome: local_state::RestoreOutcome::Restored,
-        },
-        lifecycle,
-        window,
-        cx,
-    )
-}
-
 pub(super) struct TerminalShellInit {
     pub(super) workspaces: Vec<WorkspaceTab>,
     pub(super) active_workspace_id: Option<u64>,
@@ -2016,7 +1954,6 @@ pub(super) struct TerminalShellInit {
     /// re-reads the file.
     pub(super) workspace_document: WorkspaceState,
     pub(super) workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
-    pub(super) workspace_shell: WorkspaceShellKind,
     pub(super) chart_chrome: chart_chrome::ChartChromePreferences,
     pub(super) templates: saved_workspace::SavedWorkspaceTemplates,
     pub(super) watchlist_entries: Vec<WorkspaceWatchlistEntryState>,
@@ -2179,7 +2116,7 @@ pub(super) fn restored_workspace_tab(
 pub(super) fn workspace_tabs_root(
     mut market_panes: Vec<engine_market_worker::WorkspaceMarketPane>,
     restored: WorkspaceTabsRestore<'_>,
-    workspace_factory: engine_market_worker::WorkspaceMarketFactory,
+    workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
     lifecycle: &DesktopLifecycle,
     window: &mut Window,
     cx: &mut App,
@@ -2198,8 +2135,7 @@ pub(super) fn workspace_tabs_root(
             workspaces,
             active_workspace_id: Some(plan.active_workspace_id),
             workspace_document: restored.state.clone(),
-            workspace_factory: Some(workspace_factory),
-            workspace_shell: WorkspaceShellKind::Tabs,
+            workspace_factory,
             chart_chrome,
             templates: saved_workspace::SavedWorkspaceTemplates {
                 chart_settings: restored.state.chart_settings_templates.clone(),

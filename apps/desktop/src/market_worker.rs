@@ -79,17 +79,13 @@ const CONFIRMED_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub struct MarketWorkerBootstrap {
     pub snapshot: ReplaySnapshot,
-    pub subscription_id: String,
     pub generation: MarketPublicationGeneration,
-    pub worker_label: String,
 }
 
 pub struct MarketWorkerStartup {
     pub product: InstallProviderInstrument,
     pub interval: ChartInterval,
     pub restored_viewport: Option<(i64, i64)>,
-    pub subscription_id: String,
-    pub worker_label: String,
 }
 
 /// Whether a provider-verified selection carries current terms for the same
@@ -109,14 +105,10 @@ pub fn verified_terms_supersede(
 pub struct MarketWorkerPublication {
     pub update: ReplayStreamUpdate,
     pub generation: MarketPublicationGeneration,
-    pub subscription_id: String,
-    pub worker_label: String,
-    pub ui_diagnostics: Option<PendingUiDiagnostics>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MarketPublicationGeneration {
-    selection_generation: u64,
     publication_generation: u64,
     retained_items: usize,
     first_sequence: u64,
@@ -143,23 +135,11 @@ impl MarketPublicationGeneration {
         last_sequence: u64,
     ) -> Self {
         Self {
-            selection_generation: 1,
             publication_generation,
             retained_items,
             first_sequence,
             last_sequence,
         }
-    }
-
-    #[must_use]
-    pub const fn with_selection_generation(mut self, selection_generation: u64) -> Self {
-        self.selection_generation = selection_generation;
-        self
-    }
-
-    #[must_use]
-    pub const fn selection_generation(self) -> u64 {
-        self.selection_generation
     }
 
     #[must_use]

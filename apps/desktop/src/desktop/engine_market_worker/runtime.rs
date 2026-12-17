@@ -550,22 +550,11 @@ fn deliver_fenced_pane_event(
         MarketRuntimeEvent::SeriesState(_) | MarketRuntimeEvent::DemandError(_) => {
             deliver_runtime_series_event(endpoint, event)
         }
-        MarketRuntimeEvent::SeriesSnapshot(_) | MarketRuntimeEvent::SeriesUpdate(_) => {
-            deliver_runtime_series_publication(endpoint, event, received_unix_nanos)
-        }
-        MarketRuntimeEvent::OrderBookSnapshot(_) => deliver_runtime_order_book(endpoint, event),
-        MarketRuntimeEvent::TradeTapeUpdate(_) => deliver_runtime_trade_tape(endpoint, event),
-        MarketRuntimeEvent::StudyOutputSnapshot(_)
-        | MarketRuntimeEvent::StudyOutputsInvalidated(_)
-        | MarketRuntimeEvent::StudyRemoved(_)
-        | MarketRuntimeEvent::StudyStyleOverlay(_)
-        | MarketRuntimeEvent::StudySceneDelta(_)
-        | MarketRuntimeEvent::StudyAlertTriggered(_) => deliver_runtime_study(endpoint, event),
         MarketRuntimeEvent::PriceAlertTriggered(_) => deliver_runtime_price_alert(endpoint, event),
         MarketRuntimeEvent::ProviderState(_) => {
             deliver_runtime_provider_state(endpoint, expected_provider, event)
         }
-        _ => Err("unexpected fenced pane event".into()),
+        _ => deliver_runtime_projection(endpoint, event, received_unix_nanos),
     }
 }
 
@@ -638,118 +627,68 @@ fn is_bar_publication(event: &MarketRuntimeEvent) -> bool {
     )
 }
 
-pub(super) fn deliver_runtime_series_publication(
+pub(super) fn deliver_runtime_projection(
     endpoint: &WorkerEndpoint,
     event: aeris_market_runtime::MarketConsumerEvent,
     received_unix_nanos: i64,
 ) -> Result<(), String> {
-    let (consumer_id, generation) = match &event.value {
-        MarketRuntimeEvent::SeriesSnapshot(snapshot) => (snapshot.consumer_id, snapshot.generation),
-        MarketRuntimeEvent::SeriesUpdate(update) => (update.consumer_id, update.generation),
-        _ => return Err("unexpected runtime bar event".into()),
-    };
-    if consumer_id.0.get() != endpoint.consumer_id {
-        return Err("engine realtime bar consumer mismatched".into());
-    }
-    if generation.0.get() < endpoint.active_generation {
-        return Ok(());
-    }
-    if generation.0.get() > endpoint.active_generation {
-        return Err("engine realtime bar generation advanced unexpectedly".into());
-    }
-    endpoint
-        .messages
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::series(
-                event,
-                received_unix_nanos,
-                None,
-            ),
-        ))
-        .map_err(|error| error.to_string())
-}
-
-pub(super) fn deliver_runtime_order_book(
-    endpoint: &WorkerEndpoint,
-    event: aeris_market_runtime::MarketConsumerEvent,
-) -> Result<(), String> {
-    let MarketRuntimeEvent::OrderBookSnapshot(snapshot) = &event.value else {
-        return Err("unexpected runtime order-book event".into());
-    };
-    if snapshot.consumer_id.0.get() != endpoint.consumer_id {
-        return Err("engine order-book consumer mismatched".into());
-    }
-    if snapshot.generation.0.get() < endpoint.active_generation {
-        return Ok(());
-    }
-    if snapshot.generation.0.get() > endpoint.active_generation {
-        return Err("engine order-book generation advanced unexpectedly".into());
-    }
-    endpoint
-        .messages
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(event),
-        ))
-        .map_err(|error| error.to_string())
-}
-
-pub(super) fn deliver_runtime_trade_tape(
-    endpoint: &WorkerEndpoint,
-    event: aeris_market_runtime::MarketConsumerEvent,
-) -> Result<(), String> {
-    let MarketRuntimeEvent::TradeTapeUpdate(update) = &event.value else {
-        return Err("unexpected runtime trade-tape event".into());
-    };
-    if update.consumer_id.0.get() != endpoint.consumer_id {
-        return Err("engine trade-tape consumer mismatched".into());
-    }
-    if update.generation.0.get() < endpoint.active_generation {
-        return Ok(());
-    }
-    if update.generation.0.get() > endpoint.active_generation {
-        return Err("engine trade-tape generation advanced unexpectedly".into());
-    }
-    endpoint
-        .messages
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(event),
-        ))
-        .map_err(|error| error.to_string())
-}
-
-pub(super) fn deliver_runtime_study(
-    endpoint: &WorkerEndpoint,
-    event: aeris_market_runtime::MarketConsumerEvent,
-) -> Result<(), String> {
-    let (consumer_id, generation) = match &event.value {
+    use aeris_desktop::market_worker::RuntimeProjection;
+    let (consumer_id, generation, kind) = match &event.value {
+        MarketRuntimeEvent::SeriesSnapshot(snapshot) => (
+            snapshot.consumer_id,
+            Some(snapshot.generation),
+            "realtime bar",
+        ),
+        MarketRuntimeEvent::SeriesUpdate(update) => {
+            (update.consumer_id, Some(update.generation), "realtime bar")
+        }
+        MarketRuntimeEvent::OrderBookSnapshot(snapshot) => (
+            snapshot.consumer_id,
+            Some(snapshot.generation),
+            "order-book",
+        ),
+        MarketRuntimeEvent::TradeTapeUpdate(update) => {
+            (update.consumer_id, Some(update.generation), "trade-tape")
+        }
         MarketRuntimeEvent::StudyOutputSnapshot(snapshot) => {
-            (snapshot.consumer_id, snapshot.generation)
+            (snapshot.consumer_id, snapshot.generation, "study")
         }
         MarketRuntimeEvent::StudyOutputsInvalidated(invalidated) => {
-            (invalidated.consumer_id, invalidated.generation)
+            (invalidated.consumer_id, invalidated.generation, "study")
         }
-        MarketRuntimeEvent::StudyRemoved(removed) => (removed.consumer_id, removed.generation),
-        MarketRuntimeEvent::StudyStyleOverlay(overlay) => (overlay.consumer_id, overlay.generation),
-        MarketRuntimeEvent::StudySceneDelta(delta) => (delta.consumer_id, delta.generation),
-        MarketRuntimeEvent::StudyAlertTriggered(alert) => (alert.consumer_id, alert.generation),
-        _ => return Err("unexpected runtime study event".into()),
+        MarketRuntimeEvent::StudyRemoved(removed) => {
+            (removed.consumer_id, removed.generation, "study")
+        }
+        MarketRuntimeEvent::StudyStyleOverlay(overlay) => {
+            (overlay.consumer_id, overlay.generation, "study")
+        }
+        MarketRuntimeEvent::StudySceneDelta(delta) => {
+            (delta.consumer_id, delta.generation, "study")
+        }
+        MarketRuntimeEvent::StudyAlertTriggered(alert) => {
+            (alert.consumer_id, alert.generation, "study")
+        }
+        _ => return Err("unexpected fenced pane event".into()),
     };
     if consumer_id.0.get() != endpoint.consumer_id {
-        return Err("engine study consumer mismatched".into());
+        return Err(format!("engine {kind} consumer mismatched"));
     }
     if let Some(generation) = generation {
         if generation.0.get() < endpoint.active_generation {
             return Ok(());
         }
         if generation.0.get() > endpoint.active_generation {
-            return Err("engine study generation advanced unexpectedly".into());
+            return Err(format!("engine {kind} generation advanced unexpectedly"));
         }
     }
+    let projection = if is_bar_publication(&event.value) {
+        RuntimeProjection::series(event, received_unix_nanos, None)
+    } else {
+        RuntimeProjection::event(event)
+    };
     endpoint
         .messages
-        .send(PaneProjectionEvent::RuntimeProjection(
-            aeris_desktop::market_worker::RuntimeProjection::event(event),
-        ))
+        .send(PaneProjectionEvent::RuntimeProjection(projection))
         .map_err(|error| error.to_string())
 }
 

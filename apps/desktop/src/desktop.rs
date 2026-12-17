@@ -160,9 +160,9 @@ use aeris_design_system::{
 };
 use aeris_desktop::chart_chrome;
 use aeris_desktop::market_worker::{
-    MarketDataWorker, MarketPublicationGeneration, MarketRecoveryFailure, MarketWorkerBootstrap,
-    MarketWorkerPublication, MarketWorkerRetirement, MarketWorkerStartup, OrderBookDetail,
-    PaneProjectionEvent, PendingUiDiagnostics, UiDiagnosticsFeedback, verified_terms_supersede,
+    MarketDataWorker, MarketRecoveryFailure, MarketWorkerRetirement, MarketWorkerStartup,
+    OrderBookDetail, PaneProjectionEvent, PendingUiDiagnostics, UiDiagnosticsFeedback,
+    verified_terms_supersede,
 };
 use aeris_market_data::{BarSeriesKey, ChartAggregation, ChartInterval, MarketBar};
 use aeris_market_runtime::MarketConsumerResourceClass as ConsumerResourceClass;
@@ -318,7 +318,7 @@ use terminal_chrome::{
 };
 use terminal_view::{
     TerminalShellInit, WorkspaceSplitDrag, WorkspaceTabsRestore, restored_workspace_tab,
-    terminal_root, workspace_tab_strip, workspace_tabs_root,
+    workspace_tab_strip, workspace_tabs_root,
 };
 use time_sales_panel::TimeSalesPanelState;
 use toaster::Toaster;
@@ -686,19 +686,6 @@ macro_rules! provider_action {
 provider_action!(ConnectProvider);
 provider_action!(DisconnectProvider);
 
-fn generation_status(
-    worker_label: &str,
-    subscription_id: &str,
-    generation: MarketPublicationGeneration,
-) -> String {
-    let (first_sequence, last_sequence) = generation.sequence_range();
-    format!(
-        "{worker_label} · {subscription_id} · model g{} · {} retained · seq {first_sequence}–{last_sequence}",
-        generation.publication_generation(),
-        generation.retained_items(),
-    )
-}
-
 fn publication_chart_state(accepted: bool, recovery_pending: bool) -> ChartState {
     if accepted && !recovery_pending {
         ChartState::Ready
@@ -928,9 +915,6 @@ struct WorkspaceSurface {
     chart_failure: Option<ChartFailure>,
     provider_failure_detail: Option<String>,
     theme: AerisTheme,
-    replay_label: String,
-    worker_label: String,
-    subscription_id: String,
     market_worker: MarketDataWorker,
     lifecycle: DesktopLifecycle,
     /// The newest publication awaiting its presented-frame timestamp; UI diagnostics are
@@ -3980,9 +3964,6 @@ struct TerminalStartupState {
     chart: Option<Entity<AerisChartView>>,
     chart_state: ChartState,
     chart_failure: Option<ChartFailure>,
-    replay_label: String,
-    worker_label: String,
-    subscription_id: String,
     connection_state: Option<FeedConnectionState>,
     provider: ProviderId,
     product: Option<InstallProviderInstrument>,
@@ -3994,23 +3975,16 @@ fn terminal_startup_state(startup: MarketWorkerStartup) -> TerminalStartupState 
             chart: None,
             chart_state: ChartState::Loading,
             chart_failure: None,
-            replay_label: "waiting for the runtime default".to_string(),
-            worker_label: startup.worker_label,
-            subscription_id: startup.subscription_id,
             connection_state: Some(FeedConnectionState::Discovering),
             provider: ProviderId::unsupported(),
             product: None,
         };
     }
     let Some(provider) = ProviderId::find(startup.product.provider.as_str()) else {
-        let message = ChartFailure::UnsupportedProvider.detail().to_string();
         return TerminalStartupState {
             chart: None,
             chart_state: ChartState::Error,
             chart_failure: Some(ChartFailure::UnsupportedProvider),
-            replay_label: message,
-            worker_label: startup.worker_label,
-            subscription_id: startup.subscription_id,
             connection_state: None,
             provider: ProviderId::unsupported(),
             product: None,
@@ -4020,9 +3994,6 @@ fn terminal_startup_state(startup: MarketWorkerStartup) -> TerminalStartupState 
         chart: None,
         chart_state: ChartState::Loading,
         chart_failure: None,
-        replay_label: "waiting for a covering market snapshot".to_string(),
-        worker_label: startup.worker_label,
-        subscription_id: startup.subscription_id,
         connection_state: Some(FeedConnectionState::Discovering),
         provider,
         product: Some(startup.product),
@@ -4790,11 +4761,8 @@ const fn symbol_input_action(event: &InputEvent) -> SymbolInputAction {
 }
 
 /// Every window opens maximized; the centered 1280x820 bounds are where it restores to.
-fn desktop_window_options(window_index: usize, cx: &mut App) -> WindowOptions {
-    let mut bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
-    let offset = if window_index == 0 { px(0.0) } else { px(48.0) };
-    bounds.origin.x += offset;
-    bounds.origin.y += offset;
+fn desktop_window_options(cx: &mut App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
     WindowOptions {
         window_bounds: Some(WindowBounds::Maximized(bounds)),
         titlebar: Some(TitlebarOptions {
@@ -5355,12 +5323,6 @@ struct WorkspaceTab {
     panes_with_bars: usize,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum WorkspaceShellKind {
-    Window,
-    Tabs,
-}
-
 struct TerminalApp {
     tabs: TabStrip,
     theme: AerisTheme,
@@ -5557,21 +5519,12 @@ mod workspace_tabs;
 mod layout_tabs;
 
 struct ConfiguredDesktop {
-    market_workers: Vec<(MarketWorkerStartup, MarketDataWorker)>,
     workspace_panes: Vec<engine_market_worker::WorkspaceMarketPane>,
     restored_workspace: WorkspaceState,
-    workspace_factory: Option<engine_market_worker::WorkspaceMarketFactory>,
-    layout: DesktopLayout,
+    workspace_factory: engine_market_worker::WorkspaceMarketFactory,
     chart_chrome: chart_chrome::ChartChromePreferences,
     workspace_notice: Option<String>,
     restore_outcome: local_state::RestoreOutcome,
-}
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-enum DesktopLayout {
-    #[default]
-    Windows,
-    WorkspaceTabs,
 }
 
 struct ConfiguredLifecycle {
@@ -5594,67 +5547,44 @@ fn configured_market_workers(
     services: &aeris_desktop::services::DesktopServices,
 ) -> Result<Option<ConfiguredDesktop>, String> {
     let mut arguments = command_arguments.into_iter();
-    let command = arguments.next();
-    let layout = DesktopLayout::WorkspaceTabs;
-    let workspace_factory;
-    let (market_workers, workspace_panes, lifecycle, workspace_notice) =
-        if let Some(argument) = command {
-            #[cfg(feature = "diagnostics")]
-            if argument == "--desktop-conformance" {
-                run_desktop_conformance_command(arguments)?;
-                return Ok(None);
-            }
-            #[cfg(feature = "diagnostics")]
-            if argument == "--desktop-endurance" {
-                run_desktop_endurance_command(arguments)?;
-                return Ok(None);
-            }
-            if argument == "--workspace-tabs" {
-                if arguments.next().is_some() {
-                    diagnostic!("usage: aeris_desktop --workspace-tabs");
-                    exit_after_account_refresh_quiesce(&services.account_service, 2);
-                }
-                let lifecycle = configure_desktop_state(services);
-                let group = engine_market_worker::start_workspace_tabs(
-                    &services.market,
-                    &lifecycle.workspace,
-                    services.trading.clone(),
-                    Arc::clone(&services.clock),
-                )?;
-                let workspace_notice = group.restore_notices.join("\n");
-                workspace_factory = Some(group.factory);
-                (Vec::new(), group.initial, lifecycle, workspace_notice)
-            } else {
-                diagnostic!("unsupported argument: {}", argument.to_string_lossy());
-                exit_after_account_refresh_quiesce(&services.account_service, 2);
-            }
-        } else {
-            // The installed desktop is a persisted workspace, not the legacy
-            // single-chart/window bootstrap. Starting through the workspace group
-            // restores pane identity, symbol, interval, viewport and layout and
-            // mounts the persistence owner used for subsequent durable changes.
-            let lifecycle = configure_desktop_state(services);
-            let group = engine_market_worker::start_workspace_tabs(
-                &services.market,
-                &lifecycle.workspace,
-                services.trading.clone(),
-                Arc::clone(&services.clock),
-            )?;
-            let workspace_notice = group.restore_notices.join("\n");
-            workspace_factory = Some(group.factory);
-            (Vec::new(), group.initial, lifecycle, workspace_notice)
-        };
+    if let Some(argument) = arguments.next() {
+        #[cfg(feature = "diagnostics")]
+        if argument == "--desktop-conformance" {
+            run_desktop_conformance_command(arguments)?;
+            return Ok(None);
+        }
+        #[cfg(feature = "diagnostics")]
+        if argument == "--desktop-endurance" {
+            run_desktop_endurance_command(arguments)?;
+            return Ok(None);
+        }
+        // Installed launchers can still pass the explicit workspace flag.
+        if argument != "--workspace-tabs" {
+            diagnostic!("unsupported argument: {}", argument.to_string_lossy());
+            exit_after_account_refresh_quiesce(&services.account_service, 2);
+        }
+        if arguments.next().is_some() {
+            diagnostic!("usage: aeris_desktop --workspace-tabs");
+            exit_after_account_refresh_quiesce(&services.account_service, 2);
+        }
+    }
+    let lifecycle = configure_desktop_state(services);
+    let group = engine_market_worker::start_workspace_tabs(
+        &services.market,
+        &lifecycle.workspace,
+        services.trading.clone(),
+        Arc::clone(&services.clock),
+    )?;
+    let workspace_notice = group.restore_notices.join("\n");
     // Chart chrome restores with the document: the schema 4 migration folded the legacy
     // chart-chrome file into it, and the file is never read outside the fold.
     let chart_chrome = chart_chrome::ChartChromePreferences::from_workspace_chrome(
         lifecycle.workspace.chart_chrome.as_ref(),
     );
     Ok(Some(ConfiguredDesktop {
-        market_workers,
-        workspace_panes,
-        restored_workspace: lifecycle.workspace.clone(),
-        workspace_factory,
-        layout,
+        workspace_panes: group.initial,
+        restored_workspace: lifecycle.workspace,
+        workspace_factory: group.factory,
         chart_chrome,
         workspace_notice: (!workspace_notice.is_empty()).then_some(workspace_notice),
         restore_outcome: lifecycle.restore_outcome,
@@ -6025,7 +5955,7 @@ fn run_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle) {
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx: &mut App| {
             prepare_application(&initial_theme, cx);
-            mount_desktop(configured, lifecycle, None, cx);
+            mount_desktop(configured, lifecycle, cx);
         });
 }
 
@@ -6067,104 +5997,46 @@ fn prepare_application(initial_theme: &AerisTheme, cx: &mut App) {
     }
 }
 
-/// Mounts the authenticated workspace in the existing onboarding window.
+/// Opens the authenticated workspace.
 /// Startup I/O has completed on a background worker before entering GPUI.
-fn mount_desktop(
-    configured: ConfiguredDesktop,
-    lifecycle: DesktopLifecycle,
-    mut existing_window: Option<&mut Window>,
-    cx: &mut App,
-) -> Option<Entity<TerminalApp>> {
+fn mount_desktop(configured: ConfiguredDesktop, lifecycle: DesktopLifecycle, cx: &mut App) {
     let chart_chrome = configured.chart_chrome;
     let restored_theme = chart_chrome.theme();
     cx.set_global(base_theme(&restored_theme));
     if let Err(error) = bind_desktop_keys(&chart_chrome.shortcut_overrides, cx) {
         diagnostic!("Aeris keyboard shortcuts are invalid: {error}");
-        return None;
+        return;
     }
     register_quit_hooks(&lifecycle, cx);
     let failure_lifecycle = lifecycle.clone();
-    let mut existing_root = None;
-    let mut openings = Vec::new();
-    match configured.layout {
-        DesktopLayout::Windows => {
-            for (window_index, market) in configured.market_workers.into_iter().enumerate() {
-                let window_lifecycle = lifecycle.clone();
-                let window_factory = configured.workspace_factory.clone();
-                let build = move |window: &mut Window, cx: &mut App| {
-                    terminal_root(
-                        market,
-                        window_factory,
-                        &window_lifecycle,
-                        chart_chrome,
-                        window,
-                        cx,
-                    )
-                };
-                if let Some(window) = existing_window.take() {
-                    existing_root = Some(build(window, cx));
-                } else {
-                    let options = desktop_window_options(window_index, cx);
-                    openings.push(cx.open_window(options, build));
-                }
+    let options = desktop_window_options(cx);
+    let opening = cx.open_window(options, move |window, cx| {
+        workspace_tabs_root(
+            configured.workspace_panes,
+            WorkspaceTabsRestore {
+                chart_chrome,
+                state: &configured.restored_workspace,
+                notice: configured.workspace_notice,
+                restore_outcome: configured.restore_outcome,
+            },
+            Some(configured.workspace_factory),
+            &lifecycle,
+            window,
+            cx,
+        )
+    });
+    cx.spawn(async move |cx| {
+        let failure = opening.await.err().map(|error| {
+            diagnostic!("Aeris window could not open: {error}");
+            error.to_string()
+        });
+        cx.update(|cx| {
+            if !failure_lifecycle.shutdown_started() {
+                finish_mount(failure.as_deref(), &failure_lifecycle, cx);
             }
-        }
-        DesktopLayout::WorkspaceTabs => {
-            let Some(workspace_factory) = configured.workspace_factory else {
-                diagnostic!("Aeris workspace factory is unavailable");
-                quit_without_window(tr!(workspace::WORKSPACE_UNPREPARED), &lifecycle, cx);
-                return None;
-            };
-            let build = move |window: &mut Window, cx: &mut App| {
-                workspace_tabs_root(
-                    configured.workspace_panes,
-                    WorkspaceTabsRestore {
-                        chart_chrome,
-                        state: &configured.restored_workspace,
-                        notice: configured.workspace_notice,
-                        restore_outcome: configured.restore_outcome,
-                    },
-                    workspace_factory,
-                    &lifecycle,
-                    window,
-                    cx,
-                )
-            };
-            if let Some(window) = existing_window {
-                existing_root = Some(build(window, cx));
-            } else {
-                let options = desktop_window_options(0, cx);
-                openings.push(cx.open_window(options, build));
-            }
-        }
-    }
-    finish_window_openings(openings, failure_lifecycle, cx);
-    existing_root
-}
-fn finish_window_openings<T: 'static, E: std::fmt::Display + 'static>(
-    openings: Vec<gpui::Task<Result<T, E>>>,
-    failure_lifecycle: DesktopLifecycle,
-    cx: &mut App,
-) {
-    if openings.is_empty() {
-        finish_mount(None, &failure_lifecycle, cx);
-    } else {
-        cx.spawn(async move |cx| {
-            let mut failure = None;
-            for opening in openings {
-                if let Err(error) = opening.await {
-                    diagnostic!("Aeris window could not open: {error}");
-                    failure.get_or_insert_with(|| error.to_string());
-                }
-            }
-            cx.update(|cx| {
-                if !failure_lifecycle.shutdown_started() {
-                    finish_mount(failure.as_deref(), &failure_lifecycle, cx);
-                }
-            });
-        })
-        .detach();
-    }
+        });
+    })
+    .detach();
 }
 
 fn register_quit_hooks(lifecycle: &DesktopLifecycle, cx: &mut App) {
