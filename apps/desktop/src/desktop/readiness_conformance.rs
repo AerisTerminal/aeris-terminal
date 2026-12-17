@@ -1146,8 +1146,8 @@ mod tests {
         BURST_UPDATES, ENDURANCE_QUALIFICATION_DURATION, EnduranceCompletionState,
         EnduranceCounters, EnduranceEvidenceSnapshot, FramePollGate, ProcessMemoryProbe,
         collect_endurance_with_checkpoints, collect_evidence, collect_gap_recovery_evidence,
-        collect_generation_fencing_evidence, collect_history_gap_evidence, endurance_evidence,
-        file_sha256_hex, recorded_gate, write_endurance_evidence_atomically,
+        collect_generation_fencing_evidence, endurance_evidence, file_sha256_hex, recorded_gate,
+        write_endurance_evidence_atomically,
     };
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1217,34 +1217,99 @@ mod tests {
         }
     }
 
-    fn run_provider_neutral_handoff_scenario(provider: &str) {
-        let recovery = collect_history_gap_evidence()
-            .unwrap_or_else(|error| panic!("{provider} hydration failed: {error}"));
-        assert!(
-            recovery.history_gap_requires_snapshot,
-            "{provider} must latch a sequence gap"
-        );
-        assert!(
-            recovery.history_covering_snapshot_recovers,
-            "{provider} must recover from a covering snapshot"
-        );
-        let fencing = collect_generation_fencing_evidence()
-            .unwrap_or_else(|error| panic!("{provider} fencing failed: {error}"));
-        assert!(
-            fencing.history.stale_history_snapshot_rejected,
-            "{provider} must reject stale history"
-        );
-        assert!(
-            fencing.history.newer_history_snapshot_recovers,
-            "{provider} must accept newer covering history"
-        );
+    #[test]
+    fn provider_neutral_hydration_fencing_and_recovery_match_both_boundaries()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use aeris_desktop::test_support::{fixture_futures_contract, fixture_public_crypto};
+        use aeris_instruments::InstrumentClass;
+
+        // BTC trades through the weekend. MNQ resumes on Sunday after the US DST change.
+        run_provider_neutral_handoff_scenario(
+            &fixture_public_crypto(),
+            InstrumentClass::CryptoPerpetual,
+            "USDC",
+            1_772_834_400,
+        )?;
+        run_provider_neutral_handoff_scenario(
+            &fixture_futures_contract("MNQ"),
+            InstrumentClass::Future,
+            "USD",
+            1_773_007_200,
+        )
     }
 
-    #[test]
-    fn provider_neutral_hydration_fencing_and_recovery_match_both_boundaries() {
-        for provider in ["hyperliquid", "rithmic"] {
-            run_provider_neutral_handoff_scenario(provider);
-        }
+    fn run_provider_neutral_handoff_scenario(
+        product: &aeris_contracts::InstallProviderInstrument,
+        class: aeris_instruments::InstrumentClass,
+        currency: &str,
+        second_open: i64,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            FixtureMarketEvents, FixtureSeries, MarketBarClientModel, MarketBarModelOutcome,
+            MarketRuntimeEvent, ReplayStreamUpdate, ResnapshotReason,
+        };
+        use crate::desktop::engine_market_worker as worker;
+        use aeris_chart_integration::feed::StreamDelta;
+        use aeris_market_data::ChartInterval;
+
+        let mut descriptor = worker::initial_descriptor(product).ok_or("fixture descriptor")?;
+        descriptor.asset_class = class;
+        descriptor.currency = Some(currency.to_owned());
+        let route = FixtureSeries {
+            series: worker::series_key(product, ChartInterval::Minute1)?,
+            provider_generation: product.session_generation,
+            price_scale: descriptor.price_scale,
+            quantity_scale: product.quantity_scale.try_into()?,
+        };
+        let opens = [
+            1_772_834_340,
+            second_open,
+            second_open + 60,
+            second_open + 120,
+        ];
+        let bars: Vec<_> = super::EmbeddedReplaySource
+            .into_iter()
+            .zip(opens)
+            .map(|(mut bar, open)| {
+                bar.exchange_timestamp_seconds = open;
+                bar.exchange_timestamp_unix_nanos = open * 1_000_000_000;
+                bar
+            })
+            .collect();
+        let events = FixtureMarketEvents::default();
+        let snapshot = |count, generation| {
+            let event = events.snapshot(&route, 1, generation, &bars[..count]);
+            let MarketRuntimeEvent::SeriesSnapshot(publication) = event.value else {
+                panic!("missing canonical snapshot");
+            };
+            worker::replay_runtime_snapshot(
+                &publication,
+                &descriptor,
+                bars[3].exchange_timestamp_unix_nanos,
+            )
+        };
+        let initial = snapshot(2, 1)?;
+        assert_eq!(initial.bars()[0].provenance().source_id, product.provider);
+        let covering = snapshot(4, 2)?;
+        let mut history = MarketBarClientModel::new(std::num::NonZeroUsize::new(8).expect("bound"));
+        history.apply_update(ReplayStreamUpdate::Snapshot(initial.clone()))?;
+        let before = history.current_generation().cloned();
+        let gap = StreamDelta::try_new(3, 4, covering.bars()[3].clone())?;
+        assert_eq!(
+            history.apply_update(ReplayStreamUpdate::Delta(gap))?,
+            MarketBarModelOutcome::ResnapshotRequired(ResnapshotReason::SequenceGap)
+        );
+        assert!(
+            history
+                .apply_update(ReplayStreamUpdate::Snapshot(initial))
+                .is_err()
+        );
+        assert_eq!(history.current_generation(), before.as_ref());
+        let recovered = history.apply_update(ReplayStreamUpdate::Snapshot(covering.clone()))?;
+        assert!(
+            matches!(recovered, MarketBarModelOutcome::Published(generation) if generation.items() == covering.bars())
+        );
+        Ok(())
     }
 
     #[test]

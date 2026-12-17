@@ -23,15 +23,23 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup show
       - name: Exercise the live Hyperliquid runtime and cancellation path
-        run: >-
-          cargo test -p aeris_market_runtime --locked --
-          --ignored --nocapture live_worker_cancellation_is_prompt
+        shell: bash
+        run: |
+          gate=.cache/evidence/live_market_gate_hyperliquid
+          rm -f "$gate.json" "$gate.bin"
+          cargo test -p aeris_market_providers --locked --lib -- \
+            --ignored --exact hyperliquid_realtime::tests::live_worker_cancellation_is_prompt \
+            --nocapture | tee "$RUNNER_TEMP/hyperliquid-test.log"
+          # Cargo exits successfully even when an exact filter selects no tests.
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/hyperliquid-test.log"
+          test -s "$gate.json" && test -s "$gate.bin"
       - name: Upload the recorded gate
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: live-market-gate-hyperliquid
           path: .cache/evidence/live_market_gate_hyperliquid.*
+          if-no-files-found: error
           retention-days: 30
 
   rithmic:
