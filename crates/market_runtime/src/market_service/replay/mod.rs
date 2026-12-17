@@ -322,6 +322,82 @@ fn replay_reseed_during_live_flow() {
 }
 
 #[test]
+fn replay_handoff_matches_continuous_feed_with_late_seed_overlap() {
+    let active_open = 180_000_000_000;
+    let first = (active_open + 250_000_000, 104, 3);
+    let second = (active_open + 750_000_000, 99, 2);
+    let after_boundary = (active_open + 1_000_000_000, 108, 5);
+    let last = (active_open + 2_500_000_000, 103, 7);
+    let (mut continuous, request) = setup_overlap_replay();
+    continuous.complete(request, minute_bars(0, 3), None);
+    deliver_overlap_trades(&mut continuous, [first, second, after_boundary, last]);
+
+    let (mut switched, request) = setup_overlap_replay();
+    // The same seed-covered print can be delivered with a later ingestion
+    // ordinal than the first uncovered live print.
+    deliver_overlap_trades(&mut switched, [first, after_boundary, second, last]);
+    let mut forming = minute_bars(3, 1)[0];
+    (
+        forming.open,
+        forming.high,
+        forming.low,
+        forming.close,
+        forming.volume,
+    ) = (104, 104, 99, 99, 5);
+    switched.coordinator.history_completed(
+        &request.ticket,
+        request.provider_generation,
+        request.range,
+        Ok(HistorySnapshot {
+            price_scale: 2,
+            quantity_scale: 0,
+            bars: minute_bars(0, 3),
+            forming: Some(FormingBar {
+                bar: forming,
+                trades: None,
+            }),
+            handoff_boundary_unix_nanos: Some(after_boundary.0 - 1),
+            backwards_exhausted: false,
+        }),
+    );
+    switched.tick();
+
+    let expected = settled_overlap_replay(&continuous);
+    assert_eq!(expected.last().expect("forming candle").volume, 17);
+    assert_eq!(settled_overlap_replay(&switched), expected);
+}
+
+fn setup_overlap_replay() -> (Boundary, HistoryRequest) {
+    let mut boundary = Boundary::new();
+    boundary.demand(boundary.series(), 1);
+    let request = boundary.history_request();
+    (boundary, request)
+}
+
+fn deliver_overlap_trades(boundary: &mut Boundary, prints: [(i64, i64, i64); 4]) {
+    for (index, (at, price, quantity)) in prints.into_iter().enumerate() {
+        let mut trade = rithmic_trade_for_series(
+            &boundary.series(),
+            u64::try_from(index + 1).expect("fixture ordinal"),
+            at,
+        );
+        trade.price = price;
+        trade.quantity = quantity;
+        boundary.provider_event(RithmicRealtimeEvent::Trade(1, trade));
+    }
+}
+
+fn settled_overlap_replay(boundary: &Boundary) -> Vec<MarketBar> {
+    boundary
+        .coordinator
+        .engine
+        .series_snapshot(&boundary.series())
+        .expect("canonical chart series")
+        .bars
+        .to_vec()
+}
+
+#[test]
 fn replay_stale_epoch_completion() {
     let mut harness = ReplayHarness::new();
     harness.run([ReplayStep::Demand(harness.boundary.series(), 1)]);

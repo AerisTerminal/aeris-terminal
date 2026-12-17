@@ -1160,7 +1160,13 @@ fn split_forming_period(
         }
         FormingPlan::Bucket {
             closed_before_unix_nanos,
-        } => split_time_bucket(transport, plan, bars, closed_before_unix_nanos, stop),
+        } => Ok(split_time_bucket(
+            transport,
+            plan,
+            bars,
+            closed_before_unix_nanos,
+            stop,
+        )),
         FormingPlan::Bundle { trades_per_bar } => {
             if stop.load(Ordering::Acquire) {
                 return Err(HistoryPlanError(
@@ -1197,35 +1203,17 @@ fn split_time_bucket(
     bars: &mut Vec<MarketBar>,
     closed_before_unix_nanos: i64,
     stop: &Arc<AtomicBool>,
-) -> Result<(Option<FormingBar>, i64), HistoryPlanError> {
+) -> (Option<FormingBar>, i64) {
     let replay = plan.replay;
-    // One completed bar always has to remain: a series whose only bar is
-    // still forming has no history to hand over.
-    let open = bars.len() > 1
-        && bars
-            .last()
-            .is_some_and(|bar| bar.exchange_timestamp_unix_nanos >= closed_before_unix_nanos);
-    if open {
-        let bar = bars
-            .pop()
-            .ok_or_else(|| "Rithmic history is empty".to_string())?;
-        // The provider built this partial bar at some instant no later
-        // than the end of the replay window.
-        return Ok((
-            Some(FormingBar { bar, trades: None }),
-            replay.range.end_unix_nanos,
-        ));
-    }
-    // Rithmic `RequestTimeBarReplay` frequently omits the currently
-    // forming bar until it closes. Reconstruct it hierarchically using
-    // 1-minute + 1-second time bars on the warm transport so any
-    // timeframe (5s..12h) contains every trade from second 0 of the
-    // current bucket without hitting tick-count limits or creating a
-    // seam gap against live ticks.
+    // The close marker labels the partial's period, not the time of the
+    // last trade it includes. Neither it nor the requested end proves a
+    // safe cutoff for overlapping ticks. Seed from closed sub-bars instead.
+    bars.retain(|bar| bar.exchange_timestamp_unix_nanos < closed_before_unix_nanos);
     if closed_before_unix_nanos < replay.range.end_unix_nanos
         && !stop.load(Ordering::Acquire)
-        && let Some(newest) = bars.last()
-        && let Some(sequence) = newest.source_sequence.checked_add(1)
+        && let Some(sequence) = bars
+            .last()
+            .map_or(Some(1), |last| last.source_sequence.checked_add(1))
         && let Some((forming, boundary)) = forming_time_bucket_hierarchical(
             transport,
             plan,
@@ -1234,13 +1222,11 @@ fn split_time_bucket(
             stop,
         )
     {
-        return Ok((Some(forming), boundary));
+        return (Some(forming), boundary);
     }
-    // No trades occurred in the current bucket yet (or tail fetch was
-    // skipped): hand off at `closed_before_unix_nanos` — NEVER `now` —
-    // so any buffered `TICKER_PLANT` live ticks in `[closed_before..now]`
-    // are replayed cleanly on top instead of being dropped.
-    Ok((None, closed_before_unix_nanos))
+    // The boundary is inclusive. Without a forming seed, even a trade at
+    // the first nanosecond of the open bucket has not been accounted for.
+    (None, closed_before_unix_nanos.saturating_sub(1))
 }
 
 /// Rebuilds the currently forming time bar hierarchically from 1-minute and
@@ -1381,7 +1367,7 @@ fn append_second_tail(
         Ok(second_bars) => {
             for bar in second_bars {
                 if bar.exchange_timestamp_seconds >= second_start_secs
-                    && bar.exchange_timestamp_seconds <= end_secs
+                    && bar.exchange_timestamp_seconds < end_secs
                 {
                     sub_bars.push((bar, 1));
                 }

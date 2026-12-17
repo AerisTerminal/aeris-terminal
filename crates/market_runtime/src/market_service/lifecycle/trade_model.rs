@@ -460,7 +460,12 @@ impl TradeModel {
             .timestamps
             .history_clock_unix_nanos()
             .ok_or_else(|| "Trade-built live trade has no history-clock timestamp".to_string())?;
-        if self.last_trade_sequence.is_none() && exchange_nanos <= self.history_boundary_unix_nanos
+        // An ingestion ordinal can advance while exchange-clock order moves
+        // backward. Keep the history fence after the first live print for
+        // fixed periods, where the seed accounts for whole clock ranges.
+        let time_fence = matches!(self.cadence, TradeLiveCadence::Fixed { .. });
+        if (time_fence || self.last_trade_sequence.is_none())
+            && exchange_nanos <= self.history_boundary_unix_nanos
         {
             return Ok(false);
         }

@@ -9,6 +9,7 @@ const SESSION_CLOSE: i32 = 1_797_372_000;
 const MISSING_OPEN: i32 = SESSION_CLOSE + 75 * 60;
 const NOW: u64 = 1_797_372_000 + 132 * 60;
 const MOST_RECENT_BARS: usize = 90;
+const FORMING_OPEN: i32 = SESSION_CLOSE + 84 * 60;
 
 #[derive(Default)]
 struct CmeHistoryFixture {
@@ -135,4 +136,98 @@ fn timeframe_return_repairs_missing_bar_but_keeps_cme_maintenance_close() {
     assert_eq!(repair.start_seconds, MISSING_OPEN - 60);
     assert_eq!(repair.finish_seconds, MISSING_OPEN + 120);
     assert_eq!(fixture.requests.len(), 2, "tail plus one bounded repair");
+}
+
+struct FormingHistoryFixture {
+    completed_second: bool,
+}
+
+impl RithmicHistoryTransport for FormingHistoryFixture {
+    fn collect_history(
+        &mut self,
+        request: HistoryCollectionRequest,
+    ) -> Result<CollectedHistory, RithmicHistoryAdapterError> {
+        let bars = match request.series {
+            HistorySeries::Time {
+                bar_type: DecodedTimeBarType::Minute,
+                period: 1,
+            } => vec![
+                fixture_bar(&request, FORMING_OPEN, 1),
+                fixture_bar(&request, FORMING_OPEN + 60, 1),
+            ],
+            HistorySeries::Time {
+                bar_type: DecodedTimeBarType::Second,
+                period: 1,
+            } if self.completed_second => vec![forming_second(&request)],
+            HistorySeries::Time {
+                bar_type: DecodedTimeBarType::Second,
+                period: 1,
+            } => Vec::new(),
+            _ => return Err(RithmicHistoryAdapterError::InvalidRequest),
+        };
+        Ok(CollectedHistory {
+            request,
+            bars: HistoryBars::Time(bars),
+            observed_range: None,
+            duplicate_count: 0,
+        })
+    }
+}
+
+fn forming_second(request: &HistoryCollectionRequest) -> DecodedTimeBar {
+    let mut bar = fixture_bar(request, FORMING_OPEN + 1, 1);
+    bar.bar_type = DecodedTimeBarType::Second;
+    bar.period = "1".into();
+    bar
+}
+
+fn forming_fixture_plan() -> PreparedHistoryPlan {
+    let mut plan = plan(ChartInterval::Minute1);
+    let start = u64::try_from(FORMING_OPEN).expect("positive timestamp");
+    plan.replay = replay_envelope(
+        ChartInterval::Minute1,
+        1,
+        UNIX_EPOCH + Duration::from_secs(start + 2),
+    )
+    .expect("forming replay");
+    plan
+}
+
+#[test]
+fn replay_handoff_uses_completed_subbar_end_instead_of_partial_request_end() {
+    let (_, forming, cutoff) = collect_replay(
+        &mut FormingHistoryFixture {
+            completed_second: true,
+        },
+        &forming_fixture_plan(),
+        None,
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .expect("forming history");
+    let forming = forming.expect("seeded forming bar");
+    assert_eq!(
+        forming.bar.exchange_timestamp_seconds,
+        i64::from(FORMING_OPEN)
+    );
+    assert_eq!(cutoff, i64::from(FORMING_OPEN + 1) * NANOS_PER_SECOND - 1);
+}
+
+#[test]
+fn replay_handoff_without_seed_leaves_the_first_bucket_instant_to_live() {
+    let (closed, forming, cutoff) = collect_replay(
+        &mut FormingHistoryFixture {
+            completed_second: false,
+        },
+        &forming_fixture_plan(),
+        None,
+        &Arc::new(AtomicBool::new(false)),
+    )
+    .expect("forming history");
+    assert_eq!(
+        closed.len(),
+        1,
+        "a partial must not pose as a closed candle"
+    );
+    assert!(forming.is_none());
+    assert_eq!(cutoff, i64::from(FORMING_OPEN) * NANOS_PER_SECOND - 1);
 }
