@@ -1428,6 +1428,77 @@ mod timeframe_input {
     }
 
     #[gpui::test]
+    fn workspace_save_keeps_the_displayed_interval_and_viewport_together(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let lifecycle = DesktopLifecycle::new_for_test();
+        let product = local_state::fixture_workspace().watchlist_entries[0]
+            .instrument
+            .clone()
+            .expect("saved instrument");
+        let (publications, messages) =
+            market_projection_channel(NonZeroUsize::new(8).expect("mailbox capacity"));
+        let (terminal, requests, cx) =
+            terminal_harness_with_requests(cx, lifecycle, None, product, messages);
+        let surface = cx.read(|cx| terminal.read(cx).active_surface().clone());
+        publish_snapshot(&surface, cx);
+        surface.update(cx, |pane, cx| {
+            pane.chart
+                .as_ref()
+                .expect("displayed chart")
+                .update(cx, |chart, cx| {
+                    assert!(chart.set_visible_time_range_unix_nanos(
+                        1_735_689_600_000_000_000,
+                        1_735_689_780_000_000_000,
+                    ));
+                    cx.notify();
+                });
+        });
+        let saved = |cx: &App| {
+            workspace_tab_state(terminal.read(cx).tabs.active(), cx)
+                .panes
+                .remove(0)
+        };
+        let before = cx.read(saved);
+        assert!(
+            before.viewport_start_unix_nanos.is_some(),
+            "a panned viewport is saved"
+        );
+        surface.update(cx, |pane, cx| {
+            assert!(pane.select_interval(ChartInterval::Minute5, cx))
+        });
+        let sequence = requests
+            .try_iter()
+            .find_map(|command| match command {
+                MarketWorkerCommand::EngineSelect(request) => Some(request.sequence),
+                _ => None,
+            })
+            .expect("selection");
+        publications
+            .send(PaneProjectionEvent::LocalCommandOutcome(
+                aeris_desktop::market_worker::LocalCommandOutcome::EngineSelection {
+                    sequence,
+                    succeeded: true,
+                },
+            ))
+            .expect("selection accepted");
+        surface.update(cx, |pane, cx| assert_eq!(pane.poll_market_worker(cx), 1));
+        let during = cx.read(saved);
+        assert_eq!(during.interval, before.interval);
+        assert_eq!(during.instrument, before.instrument);
+        assert_eq!(
+            during.viewport_start_unix_nanos,
+            before.viewport_start_unix_nanos
+        );
+        assert_eq!(
+            during.viewport_end_unix_nanos,
+            before.viewport_end_unix_nanos
+        );
+        publish_snapshot_at_selection(&surface, sequence, cx);
+        let after = cx.read(saved);
+        assert_eq!(after.interval, ChartInterval::Minute5.label());
+    }
+
+    #[gpui::test]
     fn portfolio_title_and_chevron_reopen_history_with_stable_tabs(cx: &mut TestAppContext) {
         use bottom_panel::BottomPanelTab::{Positions, TradeHistory};
 

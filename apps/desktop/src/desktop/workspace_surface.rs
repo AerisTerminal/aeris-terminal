@@ -103,33 +103,81 @@ struct SnapshotGap {
 }
 
 #[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct SnapshotGapEvidence {
+    gaps: Vec<SnapshotGap>,
+    interior: usize,
+    scheduled: usize,
+    unclassified: usize,
+}
+
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy)]
+enum GapSession {
+    Open,
+    Closed,
+    Unclassified,
+}
+
+#[cfg(feature = "diagnostics")]
+fn snapshot_gap_session(
+    status: &aeris_market_runtime::MarketSessionStatus,
+    next_bar: i64,
+) -> GapSession {
+    use aeris_market_runtime::MarketSessionPhase::{AlwaysOpen, Closed, Unknown};
+    match status.phase {
+        AlwaysOpen => GapSession::Open,
+        Closed
+            if status
+                .next_open_unix_nanos
+                .is_some_and(|open| open >= next_bar) =>
+        {
+            GapSession::Closed
+        }
+        Closed | Unknown => GapSession::Unclassified,
+        _ if status
+            .session_end_unix_nanos
+            .is_some_and(|end| end >= next_bar) =>
+        {
+            GapSession::Open
+        }
+        _ => GapSession::Unclassified,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
 fn snapshot_gaps(
     timestamps: impl IntoIterator<Item = i64>,
     interval_nanos: i64,
-) -> (usize, Vec<SnapshotGap>, bool) {
+    classify_session: impl Fn(i64, i64) -> GapSession,
+) -> SnapshotGapEvidence {
     const MAXIMUM_RECORDED_GAPS: usize = 32;
     let mut previous: Option<i64> = None;
-    let mut count = 0;
-    let mut gaps = Vec::with_capacity(MAXIMUM_RECORDED_GAPS);
+    let mut evidence = SnapshotGapEvidence::default();
     for timestamp in timestamps {
-        if let Some(start) = previous {
-            let distance = timestamp.saturating_sub(start);
-            if distance != interval_nanos {
-                count += 1;
-                if gaps.len() < MAXIMUM_RECORDED_GAPS {
-                    gaps.push(SnapshotGap {
-                        start_utc_ns: start.saturating_add(interval_nanos),
-                        missing_intervals: distance
-                            .div_euclid(interval_nanos)
-                            .saturating_sub(1)
-                            .max(0),
+        let Some(start) = previous.replace(timestamp) else {
+            continue;
+        };
+        let distance = timestamp.saturating_sub(start);
+        if distance <= interval_nanos {
+            continue;
+        }
+        let first_missing = start.saturating_add(interval_nanos);
+        match classify_session(first_missing, timestamp) {
+            GapSession::Closed => evidence.scheduled += 1,
+            GapSession::Open if distance % interval_nanos == 0 => {
+                evidence.interior += 1;
+                if evidence.gaps.len() < MAXIMUM_RECORDED_GAPS {
+                    evidence.gaps.push(SnapshotGap {
+                        start_utc_ns: first_missing,
+                        missing_intervals: distance.div_euclid(interval_nanos) - 1,
                     });
                 }
             }
+            GapSession::Open | GapSession::Unclassified => evidence.unclassified += 1,
         }
-        previous = Some(timestamp);
     }
-    (count, gaps, count > MAXIMUM_RECORDED_GAPS)
+    evidence
 }
 
 /// The persisted chart time zone, or the chart default for legacy workspaces without one.
@@ -567,6 +615,43 @@ impl PanePresentation {
 }
 
 impl WorkspaceSurface {
+    /// The displayed chart supplies both the saved market binding and its
+    /// viewport. A committed but unpainted replacement must not mix the two.
+    pub(super) fn workspace_chart_binding(
+        &self,
+        cx: &App,
+    ) -> Option<(InstallProviderInstrument, ChartInterval, Option<(i64, i64)>)> {
+        let retained = self.chart_pane_controller.retained_chart_target();
+        let retained_replay = retained
+            .and_then(|target| target.product.as_ref())
+            .is_some_and(|product| {
+                aeris_market_runtime::is_recording_replay_provider(&product.provider)
+            });
+        let (product, interval) = match retained {
+            Some(target) if !retained_replay => (target.product.clone()?, target.interval),
+            _ => (self.persisted_product()?, self.interval),
+        };
+        let viewport = if self.recording_replay_on() || retained_replay {
+            None
+        } else {
+            self.workspace_chart_viewport(cx)
+        };
+        Some((product, interval, viewport))
+    }
+
+    fn workspace_chart_viewport(&self, cx: &App) -> Option<(i64, i64)> {
+        let restored = self.persistence.restored_viewport();
+        self.chart.as_ref().map_or(restored, |chart| {
+            let chart = chart.read(cx);
+            super::durable_workspace_viewport(
+                restored,
+                chart.has_market_data(),
+                chart.is_at_latest(),
+                chart.visible_time_range_unix_nanos(),
+            )
+        })
+    }
+
     pub(super) const fn take_chart_persistence_dirty(&mut self) -> bool {
         self.persistence.take_dirty()
     }
@@ -1902,43 +1987,7 @@ impl WorkspaceSurface {
         self.live_evidence_publications = self.live_evidence_publications.saturating_add(1);
         match update {
             ReplayStreamUpdate::Snapshot(snapshot) => {
-                let interval_nanos = (snapshot.bar_definition().interval_seconds > 0).then(|| {
-                    i64::from(snapshot.bar_definition().interval_seconds)
-                        .saturating_mul(1_000_000_000)
-                });
-                let gap_evidence = interval_nanos.map(|interval_nanos| {
-                    snapshot_gaps(
-                        snapshot
-                            .bars()
-                            .iter()
-                            .map(|bar| bar.provenance().exchange_timestamp_unix_nanos),
-                        interval_nanos,
-                    )
-                });
-                let first_timestamp = snapshot
-                    .bars()
-                    .first()
-                    .map_or(0, |bar| bar.provenance().exchange_timestamp_unix_nanos);
-                let last_timestamp = snapshot
-                    .bars()
-                    .last()
-                    .map_or(0, |bar| bar.provenance().exchange_timestamp_unix_nanos);
-                let interior_gaps = gap_evidence
-                    .as_ref()
-                    .map_or_else(|| "null".to_string(), |(count, _, _)| count.to_string());
-                let gaps = gap_evidence.as_ref().map_or_else(
-                    || "[]".to_string(),
-                    |(_, gaps, _)| serde_json::json!(gaps).to_string(),
-                );
-                let gaps_truncated = gap_evidence
-                    .as_ref()
-                    .is_some_and(|(_, _, truncated)| *truncated);
-                let interval_nanos =
-                    interval_nanos.map_or_else(|| "null".to_string(), |value| value.to_string());
-                diagnostic!(
-                    "AERIS_LIVE_SNAPSHOT {{\"bar_count\":{},\"first_timestamp\":{first_timestamp},\"last_timestamp\":{last_timestamp},\"interior_gaps\":{interior_gaps},\"interval_nanos\":{interval_nanos},\"gaps\":{gaps},\"gaps_truncated\":{gaps_truncated}}}",
-                    snapshot.bars().len()
-                );
+                self.record_snapshot_evidence(snapshot);
             }
             ReplayStreamUpdate::Delta(delta) => diagnostic!(
                 "AERIS_LIVE_UPDATE {{\"kind\":\"delta\",\"timestamp\":{}}}",
@@ -1950,6 +1999,50 @@ impl WorkspaceSurface {
                 tail.forming()
             ),
         }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn record_snapshot_evidence(&self, snapshot: &aeris_chart_integration::feed::ReplaySnapshot) {
+        use aeris_market_runtime::market_service::calendar::MarketCalendarService;
+        // Session/week bars publish nominal seconds for display, not fixed UTC cadence.
+        let seconds = snapshot.bar_definition().interval_seconds;
+        let interval_nanos = (1..86_400)
+            .contains(&seconds)
+            .then(|| i64::from(seconds) * NANOS_PER_SECOND);
+        let timestamps = || {
+            snapshot
+                .bars()
+                .iter()
+                .map(|bar| bar.provenance().exchange_timestamp_unix_nanos)
+        };
+        let gaps = interval_nanos.map(|interval| {
+            let mut calendar = MarketCalendarService::default();
+            if let Some(instrument) = &self.product {
+                calendar.resolve(instrument);
+            }
+            snapshot_gaps(timestamps(), interval, |start, next_bar| {
+                let instrument_id = self
+                    .product
+                    .as_ref()
+                    .map_or("", |product| product.instrument_id.as_str());
+                snapshot_gap_session(
+                    &calendar.status(instrument_id, start.div_euclid(1_000_000)),
+                    next_bar,
+                )
+            })
+        });
+        let report = serde_json::json!({
+            "bar_count": snapshot.bars().len(),
+            "first_timestamp": timestamps().next().unwrap_or(0),
+            "last_timestamp": timestamps().next_back().unwrap_or(0),
+            "interval_nanos": interval_nanos,
+            "interior_gaps": gaps.as_ref().map(|evidence| evidence.interior),
+            "scheduled_closure_gaps": gaps.as_ref().map(|evidence| evidence.scheduled),
+            "unclassified_gaps": gaps.as_ref().map(|evidence| evidence.unclassified),
+            "gaps": gaps.as_ref().map_or(&[][..], |evidence| evidence.gaps.as_slice()),
+            "gaps_truncated": gaps.as_ref().is_some_and(|evidence| evidence.interior > evidence.gaps.len()),
+        });
+        diagnostic!("AERIS_LIVE_SNAPSHOT {report}");
     }
 
     fn restore_chart_presentation(
@@ -1986,6 +2079,11 @@ impl WorkspaceSurface {
         snapshot: &aeris_chart_integration::feed::ReplaySnapshot,
         cx: &mut Context<Self>,
     ) {
+        // The workspace may have saved the previous displayed binding while
+        // this generation was loading; its new binding is durable only now.
+        if self.chart_pane_controller.retained_chart_target().is_some() {
+            self.persistence.mark_dirty();
+        }
         let theme = self.theme;
         let chart = cx.new(move |_| AerisChartView::with_replay_and_theme(snapshot, &theme));
         if let Some(name) = &self.provider_display_name {
@@ -4343,16 +4441,20 @@ impl WorkspaceSurface {
     /// in `apply_publication` when the replacement's covering snapshot arrives.
     /// Dropping it here is what produced the blank surface on every switch.
     pub(super) fn commit_pending_selection(&mut self, sequence: u64, cx: &mut Context<Self>) {
+        let outgoing_is_displayed = !self.chart_pane_controller.chart_needs_replacement();
         if super::provider_presentation(self.provider).is_none()
             || !self.chart_pane_controller.accept(sequence)
         {
             return;
         }
-        self.chart_pane_controller
-            .remember_previous_selection(self.product.clone(), self.interval);
-        self.restore_descriptor.clone_from(&self.descriptor);
-        self.restore_provider_display_name
-            .clone_from(&self.provider_display_name);
+        // Don't replace A's rollback binding with B if B never installed.
+        if outgoing_is_displayed {
+            self.chart_pane_controller
+                .remember_previous_selection(self.product.clone(), self.interval);
+            self.restore_descriptor.clone_from(&self.descriptor);
+            self.restore_provider_display_name
+                .clone_from(&self.provider_display_name);
+        }
         let bound = self
             .pending_descriptor
             .as_ref()
@@ -4372,9 +4474,14 @@ impl WorkspaceSurface {
         // drawings; a symbol replacement must not carry price-anchored drawings
         // onto another instrument.
         self.retain_chart_presentation(cx);
-        if let Some(target) = self.chart_pane_controller.take_pending_target() {
+        let target = self.chart_pane_controller.take_pending_target();
+        self.persistence
+            .replace_selection_viewport(target.as_ref().and_then(|target| target.viewport));
+        if let Some(target) = target {
             self.interval = target.interval;
-            self.persistence.mark_dirty();
+            if self.chart_pane_controller.retained_chart_target().is_none() {
+                self.persistence.mark_dirty();
+            }
             if let Some(requested) = target.product {
                 // A watchlist or linked request carries terms saved when it was added; a
                 // provider whose price increment follows the price level has moved on since.
@@ -4413,7 +4520,6 @@ impl WorkspaceSurface {
                 self.order_flow.clear_instrument();
             }
         }
-        self.persistence.forget_viewports();
         self.chart_state = ChartState::Loading;
         self.sync_order_book_demand(cx);
         cx.notify();
@@ -4430,6 +4536,7 @@ impl WorkspaceSurface {
         };
         let product = previous.product;
         let interval = previous.interval;
+        let viewport = self.workspace_chart_viewport(cx);
         if let Some(provider) = product
             .as_ref()
             .and_then(|product| ProviderId::find(&product.provider))
@@ -4472,6 +4579,7 @@ impl WorkspaceSurface {
             self.chart_pane_controller.request(sequence);
             self.chart_pane_controller
                 .set_pending_target(sequence, interval, None);
+            self.chart_pane_controller.set_rollback_viewport(viewport);
         }
         cx.notify();
     }

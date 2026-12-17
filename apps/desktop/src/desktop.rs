@@ -3079,6 +3079,7 @@ fn follow_chart_viewport(
         app.retained_chart_presentation.price_precision = chart.read(cx).selected_price_precision();
     }
     if provider_presentation(app.provider).is_some()
+        && let Some(generation) = app.chart_pane_controller.settled_chart_generation()
         && let Some(viewport) = app
             .bar_replay_history_viewport(cx)
             .or_else(|| chart.read(cx).visible_time_range_unix_nanos())
@@ -3091,7 +3092,7 @@ fn follow_chart_viewport(
             Some(theme_pal),
             |(start, end), g, t| {
                 market_worker
-                    .try_set_chart_viewport_with_context(start, end, g, t)
+                    .try_set_chart_viewport_with_context(generation, start, end, g, t)
                     .is_ok()
             },
         );
@@ -5401,25 +5402,7 @@ fn workspace_tab_state(workspace: &WorkspaceTab, cx: &App) -> WorkspaceTabState 
             .iter()
             .filter_map(|pane| {
                 let surface = pane.surface.read(cx);
-                // A recording replay is never saved: the pane keeps the instrument it showed
-                // before the replay, opening at its latest bars.
-                let instrument = surface.persisted_product()?;
-                let viewport = if surface.recording_replay_on() {
-                    None
-                } else {
-                    surface.chart.as_ref().map_or(
-                        surface.persistence.restored_viewport(),
-                        |chart| {
-                            let chart = chart.read(cx);
-                            durable_workspace_viewport(
-                                surface.persistence.restored_viewport(),
-                                chart.has_market_data(),
-                                chart.is_at_latest(),
-                                chart.visible_time_range_unix_nanos(),
-                            )
-                        },
-                    )
-                };
+                let (instrument, interval, viewport) = surface.workspace_chart_binding(cx)?;
                 Some(WorkspacePaneState {
                     pane_id: pane.id,
                     consumer_id: pane.consumer_id,
@@ -5442,7 +5425,7 @@ fn workspace_tab_state(workspace: &WorkspaceTab, cx: &App) -> WorkspaceTabState 
                         .to_u32()
                         .unwrap_or(400),
                     side_panel_split_basis_points: surface.chrome.side_panel_split_basis_points(),
-                    interval: surface.interval.label().to_string(),
+                    interval: interval.label().to_string(),
                     order_book: surface.workspace_order_book_state(cx),
                 })
             })

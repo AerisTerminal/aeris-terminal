@@ -1040,7 +1040,17 @@ impl MarketDataWorker {
         start_unix_nanos: i64,
         end_unix_nanos: i64,
     ) -> Result<(), MarketWorkerSendError> {
-        self.try_set_chart_viewport_with_context(start_unix_nanos, end_unix_nanos, None, None)
+        let selection_generation = self
+            .engine_selection_sequence
+            .as_ref()
+            .map_or(0, |sequence| sequence.load(Ordering::Acquire));
+        self.try_set_chart_viewport_with_context(
+            selection_generation,
+            start_unix_nanos,
+            end_unix_nanos,
+            None,
+            None,
+        )
     }
 
     /// Reports the visible chart range together with optional pane pixel geometry and theme palette.
@@ -1049,15 +1059,12 @@ impl MarketDataWorker {
     /// Returns why the update was not queued: the bounded command mailbox is full or disconnected.
     pub fn try_set_chart_viewport_with_context(
         &self,
+        selection_generation: u64,
         start_unix_nanos: i64,
         end_unix_nanos: i64,
         viewport: Option<aeris_market_runtime::study::StudyViewportGeometry>,
         theme: Option<aeris_market_runtime::study::StudyThemePalette>,
     ) -> Result<(), MarketWorkerSendError> {
-        let selection_generation = self
-            .engine_selection_sequence
-            .as_ref()
-            .map_or(0, |sequence| sequence.load(Ordering::Acquire));
         let update = ChartViewportUpdate {
             start_unix_nanos,
             end_unix_nanos,

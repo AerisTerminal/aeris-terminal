@@ -46,6 +46,8 @@ impl ChartState {
 pub(super) struct PendingChartTarget {
     pub(super) interval: ChartInterval,
     pub(super) product: Option<InstallProviderInstrument>,
+    // Only a rollback carries the displayed viewport into a new generation.
+    pub(super) viewport: Option<(i64, i64)>,
 }
 
 pub(super) struct ChartPaneController {
@@ -88,7 +90,17 @@ impl ChartPaneController {
         product: Option<InstallProviderInstrument>,
     ) {
         if self.is_pending(generation) {
-            self.pending_target = Some(PendingChartTarget { interval, product });
+            self.pending_target = Some(PendingChartTarget {
+                interval,
+                product,
+                viewport: None,
+            });
+        }
+    }
+
+    pub(super) fn set_rollback_viewport(&mut self, viewport: Option<(i64, i64)>) {
+        if let Some(target) = &mut self.pending_target {
+            target.viewport = viewport;
         }
     }
 
@@ -115,7 +127,19 @@ impl ChartPaneController {
         product: Option<InstallProviderInstrument>,
         interval: ChartInterval,
     ) {
-        self.restore_target = Some(PendingChartTarget { interval, product });
+        self.restore_target = Some(PendingChartTarget {
+            interval,
+            product,
+            viewport: None,
+        });
+    }
+
+    /// A covering snapshot has not replaced this chart yet. Once it has, the
+    /// current binding owns the displayed chart even if live readiness is pending.
+    pub(super) fn retained_chart_target(&self) -> Option<&PendingChartTarget> {
+        self.restore_target
+            .as_ref()
+            .filter(|_| self.chart_needs_replacement())
     }
 
     pub(super) fn restore_product(&self) -> Option<&InstallProviderInstrument> {
@@ -194,6 +218,12 @@ impl ChartPaneController {
 
     pub(super) fn chart_needs_replacement(&self) -> bool {
         self.displayed_generation != Some(self.current_generation)
+    }
+
+    pub(super) fn settled_chart_generation(&self) -> Option<u64> {
+        self.displayed_generation.filter(|generation| {
+            self.pending_selection.is_none() && *generation == self.current_generation
+        })
     }
 
     pub(super) fn selection_in_progress(&self) -> bool {

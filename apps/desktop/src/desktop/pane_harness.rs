@@ -2415,6 +2415,98 @@ fn pane_harness_recovery_keeps_fenced_snapshot_until_exact_request_projection(
 }
 
 #[gpui::test]
+fn pane_harness_rapid_switch_rolls_back_to_the_displayed_binding(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let (old_chart, old_product) = harness.original_chart(cx);
+    let product = old_product.expect("original instrument");
+    let viewport = old_chart.update(cx, |chart, cx| {
+        assert!(chart.set_visible_time_range_unix_nanos(
+            1_735_689_600_000_000_000,
+            1_735_689_780_000_000_000,
+        ));
+        assert!(!chart.is_at_latest());
+        cx.notify();
+        chart
+            .visible_time_range_unix_nanos()
+            .expect("panned viewport")
+    });
+    let b = harness.commit_interval_switch(ChartInterval::Minute5, cx);
+    let c = harness.commit_interval_switch(ChartInterval::Minute15, cx);
+    let stale = harness.fixture_snapshot(&product, ChartInterval::Minute5, b, 12);
+    harness.deliver(stale, cx);
+    harness.deliver(
+        harness.fixture_readiness(c, aeris_market_runtime::SeriesLoadState::Failed, "fixture"),
+        cx,
+    );
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(
+            pane.chart.as_ref().map(Entity::entity_id),
+            Some(old_chart.entity_id())
+        );
+        assert_eq!(pane.interval, ChartInterval::Minute1, "B never displayed");
+        assert!(!pane.chart_pane_controller.accept_publication(b));
+        assert!(!pane.chart_pane_controller.accept_publication(c));
+    });
+    let request = harness
+        .commands
+        .as_ref()
+        .expect("commands")
+        .try_iter()
+        .find_map(|command| match command {
+            MarketWorkerCommand::EngineSelect(request) => Some(request),
+            _ => None,
+        })
+        .expect("restoring demand");
+    assert_eq!(request.interval, ChartInterval::Minute1);
+    assert_eq!(request.product, product);
+    assert!(request.sequence > c);
+    harness.commit_selection(request.sequence);
+    harness.pane.update(cx, |pane, cx| {
+        assert_eq!(pane.poll_market_worker(cx), 1);
+        assert_eq!(pane.persistence.restored_viewport(), Some(viewport));
+    });
+    let restored = harness.fixture_snapshot(&product, request.interval, request.sequence, 12);
+    harness.deliver(restored, cx);
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        let chart = pane.chart.as_ref().expect("restored chart").read(cx);
+        assert_eq!(chart.visible_time_range_unix_nanos(), Some(viewport));
+        assert!(!pane.chart_pane_controller.chart_needs_replacement());
+    });
+}
+
+#[gpui::test]
+fn pane_harness_rapid_switch_restores_b_once_b_has_displayed(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let (_, product) = harness.original_chart(cx);
+    let product = product.expect("initial instrument");
+    let b = harness.commit_interval_switch(ChartInterval::Minute5, cx);
+    let snapshot = harness.fixture_snapshot(&product, ChartInterval::Minute5, b, 12);
+    harness.deliver(snapshot, cx);
+    let (displayed, _) = harness.original_chart(cx);
+    let c = harness.commit_interval_switch(ChartInterval::Minute15, cx);
+    harness.deliver(
+        harness.fixture_readiness(c, aeris_market_runtime::SeriesLoadState::Failed, "fixture"),
+        cx,
+    );
+    cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        assert_eq!(
+            pane.chart.as_ref().map(Entity::entity_id),
+            Some(displayed.entity_id())
+        );
+        assert_eq!(pane.interval, ChartInterval::Minute5);
+        assert!(pane.chart_pane_controller.accept_publication(b));
+        assert!(!pane.chart_pane_controller.accept_publication(c));
+    });
+}
+
+#[gpui::test]
 fn pane_harness_failed_committed_interval_restores_previous_chart_with_one_notice(
     cx: &mut TestAppContext,
 ) {

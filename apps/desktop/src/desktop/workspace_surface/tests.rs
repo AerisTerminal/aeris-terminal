@@ -5,18 +5,57 @@ use super::*;
 #[cfg(feature = "diagnostics")]
 #[test]
 fn live_snapshot_gaps_keep_the_metric_and_bound_the_evidence() {
-    let (count, gaps, truncated) = snapshot_gaps([0, 60, 240, 300], 60);
-    assert_eq!(count, 1);
-    assert_eq!(gaps[0].start_utc_ns, 120);
-    assert_eq!(gaps[0].missing_intervals, 2);
-    assert!(!truncated);
+    let evidence = snapshot_gaps([0, 60, 240, 300], 60, |_, _| GapSession::Open);
+    assert_eq!(evidence.interior, 1);
+    assert_eq!(evidence.gaps[0].start_utc_ns, 120);
+    assert_eq!(evidence.gaps[0].missing_intervals, 2);
+    assert_eq!(evidence.gaps.len(), evidence.interior);
 
     let timestamps = (0..=33).map(|index| index * 120);
-    let (count, gaps, truncated) = snapshot_gaps(timestamps, 60);
-    assert_eq!(count, 33);
-    assert_eq!(gaps.len(), 32);
-    assert_eq!(gaps[31].start_utc_ns, 31 * 120 + 60);
-    assert!(truncated);
+    let evidence = snapshot_gaps(timestamps, 60, |_, _| GapSession::Open);
+    assert_eq!(evidence.interior, 33);
+    assert_eq!(evidence.gaps.len(), 32);
+    assert_eq!(evidence.gaps[31].start_utc_ns, 31 * 120 + 60);
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+fn live_snapshot_gaps_distinguish_closed_open_and_unknown_sessions() {
+    use aeris_desktop::test_support::{fixture_futures_contract, fixture_public_crypto};
+    use aeris_market_runtime::market_service::calendar::MarketCalendarService;
+    let friday = "2026-02-06T21:59:00Z";
+    let sunday = "2026-02-08T23:00:00Z";
+    let nanos = |time: &str| {
+        chrono::DateTime::parse_from_rfc3339(time)
+            .expect("valid UTC instant")
+            .timestamp_nanos_opt()
+            .expect("fixture time in range")
+    };
+    let interval = 60 * NANOS_PER_SECOND;
+    let cme = fixture_futures_contract("ES");
+    let crypto = fixture_public_crypto();
+    let mut calendar = MarketCalendarService::default();
+    calendar.resolve(&cme);
+    calendar.resolve(&crypto);
+    let classify =
+        |id: &str, start, end| snapshot_gap_session(&calendar.status(id, start / 1_000_000), end);
+    let timestamps = [nanos(friday), nanos(sunday), nanos(sunday) + interval * 2];
+    let cme_evidence = snapshot_gaps(timestamps, interval, |start, end| {
+        classify(&cme.instrument_id, start, end)
+    });
+    assert_eq!(cme_evidence.scheduled, 1);
+    assert_eq!(cme_evidence.interior, 1);
+    assert_eq!(cme_evidence.gaps[0].missing_intervals, 1);
+    let crypto_evidence = snapshot_gaps(timestamps, interval, |start, end| {
+        classify(&crypto.instrument_id, start, end)
+    });
+    assert_eq!(crypto_evidence.interior, 2);
+    assert_eq!(crypto_evidence.scheduled, 0);
+    let unknown_evidence = snapshot_gaps(timestamps, interval, |start, end| {
+        classify("unknown", start, end)
+    });
+    assert_eq!(unknown_evidence.unclassified, 2);
+    assert_eq!(unknown_evidence.interior, 0);
 }
 
 #[test]

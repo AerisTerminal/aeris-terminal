@@ -118,9 +118,10 @@ impl PanePersistence {
         true
     }
 
-    /// Drops both viewports when the pane switches selection: they describe the old series.
-    pub(super) fn forget_viewports(&mut self) {
-        self.restored_viewport = None;
+    /// A new selection starts without the old viewport, except when it is
+    /// explicitly restoring the same displayed binding under a new generation.
+    pub(super) fn replace_selection_viewport(&mut self, viewport: Option<Viewport>) {
+        self.restored_viewport = viewport;
         self.reported_study_context = None;
     }
 }
@@ -216,7 +217,7 @@ mod tests {
     fn a_selection_switch_forgets_both_viewports() {
         let mut persistence = PanePersistence::restore(None, Some((10, 20)));
         assert!(persistence.report_study_context((10, 20), None, None, |_, _, _| true));
-        persistence.forget_viewports();
+        persistence.replace_selection_viewport(None);
         assert_eq!(persistence.restored_viewport(), None);
         assert!(persistence.report_study_context((10, 20), None, None, |_, _, _| true));
     }
