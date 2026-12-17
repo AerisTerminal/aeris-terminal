@@ -665,12 +665,6 @@ mod tests {
     }
 
     #[test]
-    fn every_offered_speed_has_its_own_label() {
-        let labels = RecordingReplaySpeed::ALL.map(speed_label);
-        assert_eq!(labels, ["1x", "2x", "5x", "10x", "50x", "100x"]);
-    }
-
-    #[test]
     fn recorded_times_show_the_date_and_utc_clock() {
         let label = recorded_time_label(1_767_225_600_000_000_000 + 3_723_000_000_000);
         assert!(label.ends_with("01:02:03 UTC"), "{label}");

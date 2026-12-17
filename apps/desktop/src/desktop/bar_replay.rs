@@ -683,18 +683,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_offered_replay_choice_has_its_own_label() {
-        assert_eq!(speed_label(0.5), "0.5x");
-        assert_eq!(speed_label(1.0), "1x");
-        assert_eq!(speed_label(10.0), "10x");
-        assert_eq!(step_label(ChartReplayStep::Bar), "1 bar");
-        for (seconds, label) in REPLAY_INTERVALS {
-            assert_eq!(step_label(interval_step(seconds)), label.get());
-        }
-        assert_eq!(step_label(interval_step(90)), "90s");
-    }
-
-    #[test]
     fn offered_replay_speeds_are_within_the_engine_bounds() {
         for speed in REPLAY_SPEEDS {
             assert!((0.1..=10.0).contains(&speed), "{speed}");

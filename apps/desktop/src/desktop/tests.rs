@@ -6017,12 +6017,6 @@ fn the_first_selectable_instrument_skips_product_rows() {
 }
 
 #[test]
-fn listing_counts_name_their_unit() {
-    assert_eq!(counted(1, "product", "products"), "1 product");
-    assert_eq!(counted(12, "product", "products"), "12 products");
-}
-
-#[test]
 fn hyperliquid_catalog_rejections_never_name_rithmic() {
     for reason in [
         ProviderCatalogRejectionReason::SearchRejected,

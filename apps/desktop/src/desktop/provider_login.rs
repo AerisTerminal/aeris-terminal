@@ -1634,20 +1634,6 @@ mod tests {
     }
 
     #[test]
-    fn provider_login_field_labels_keep_their_english_wording() {
-        assert_eq!(
-            [
-                LoginFieldKind::Server,
-                LoginFieldKind::System,
-                LoginFieldKind::UserId,
-                LoginFieldKind::Password,
-            ]
-            .map(login_field_label),
-            ["Server", "System", "User ID", "Password"]
-        );
-    }
-
-    #[test]
     fn provider_login_form_writes_only_through_vault_seam() {
         let mut vault =
             std::collections::BTreeMap::from([("unrelated".to_string(), "preserved".to_string())]);

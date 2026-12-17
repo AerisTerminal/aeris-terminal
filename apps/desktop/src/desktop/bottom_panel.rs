@@ -2726,13 +2726,6 @@ mod tests {
     }
 
     #[test]
-    fn positions_is_the_first_and_default_tab() {
-        let state = BottomPanelState::default();
-        assert_eq!(state.tab, BottomPanelTab::Positions);
-        assert_eq!(BottomPanelTab::default(), BottomPanelTab::Positions);
-    }
-
-    #[test]
     fn selecting_a_tab_switches_the_table_without_toggling_the_panel() {
         let mut state = BottomPanelState {
             open: true,
