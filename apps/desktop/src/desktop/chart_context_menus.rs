@@ -1218,7 +1218,7 @@ fn chart_settings_section_header(section: ChartSettingsSection, theme: &AerisThe
     div()
         .flex()
         .flex_col()
-        .gap_0p5()
+        .gap_1()
         .child(
             div()
                 .text_base()
@@ -1229,7 +1229,7 @@ fn chart_settings_section_header(section: ChartSettingsSection, theme: &AerisThe
         .child(
             div()
                 .text_xs()
-                .text_color(gpui_color(colors.text_tertiary))
+                .text_color(gpui_color(colors.text_dim))
                 .child(section.description()),
         )
 }
@@ -1302,6 +1302,7 @@ fn chart_settings_sidebar(
         "chart_settings_sections",
         tr!(chart_menu::CHART_SETTINGS_SECTIONS),
     )
+    .gap_1()
     .flex_1()
     .min_h_0()
     .children(ChartSettingsSection::ALL.into_iter().map(|section| {
@@ -1309,7 +1310,13 @@ fn chart_settings_sidebar(
         Tab::new(("chart_settings_section", section as usize), theme)
             .sidebar()
             .selected(selected == section)
-            .gap_2()
+            .h(design_rems(28.0))
+            .px_1p5()
+            .gap_1p5()
+            .text_xs()
+            .when(selected != section, |tab| {
+                tab.font_weight(platform_font_weight(TypographyRole::Normal))
+            })
             .on_click(move |_, _, cx| {
                 terminal.update(cx, |terminal, terminal_cx| {
                     terminal.set_chart_settings_section(section, terminal_cx);
@@ -1619,9 +1626,9 @@ fn chart_settings_template_save_dialog(
 }
 
 /// Height of one settings row.
-const SETTINGS_ROW_HEIGHT: f32 = 40.0;
-/// Width of one color column in a paired row (up and down, above and below).
-const SETTINGS_PAIR_COLUMN_WIDTH: f32 = 136.0;
+const SETTINGS_ROW_HEIGHT: f32 = 36.0;
+/// Shared width of the chart's color pills, column captions and select triggers.
+const CHART_CONTROL_WIDTH: f32 = 104.0;
 /// Width of the trailing switch column of paired rows. Rows without a switch keep it empty so
 /// every row's colors line up under their captions.
 const SETTINGS_SWITCH_COLUMN_WIDTH: f32 = 44.0;
@@ -2476,9 +2483,11 @@ fn settings_label(
         .min_w_0()
         .flex()
         .flex_col()
+        .gap_1()
         .child(
             div()
                 .text_sm()
+                .font_weight(platform_font_weight(TypographyRole::Emphasis))
                 .text_color(gpui_color(if enabled {
                     colors.text_primary
                 } else {
@@ -2488,9 +2497,8 @@ fn settings_label(
         )
         .children(hint.map(|hint| {
             div()
-                .truncate()
                 .text_xs()
-                .text_color(gpui_color(colors.text_tertiary))
+                .text_color(gpui_color(colors.text_dim))
                 .child(hint)
         }))
 }
@@ -2507,10 +2515,12 @@ fn settings_row(
         .min_h(design_rems(SETTINGS_ROW_HEIGHT))
         .py_1()
         .flex()
+        .flex_wrap()
         .items_center()
-        .justify_between()
-        .gap_4()
-        .child(settings_label(label, hint, enabled, theme))
+        .justify_end()
+        .gap_x_3()
+        .gap_y_1()
+        .child(settings_label(label, hint, enabled, theme).min_w(design_rems(140.0)))
         .child(control)
         .into_any_element()
 }
@@ -2602,8 +2612,7 @@ pub(super) fn color_swatch_dot(value: &str, theme: &AerisTheme) -> Div {
         )
 }
 
-/// Width of every settings control trigger, color swatches and dropdowns alike, so the
-/// controls in a column line up.
+/// Standard control width in the other settings dialogs.
 pub(super) const SETTINGS_CONTROL_WIDTH: f32 = 120.0;
 
 /// The secondary button that shows a color's swatch and hex code and opens its picker.
@@ -2684,21 +2693,31 @@ fn settings_color_control(ui: SettingsUi<'_>, cell: ColorCell<'_>, enabled: bool
     let open_picker = ui
         .color_picker
         .filter(|picker| enabled && picker.setting == setting);
-    let mut control = div().relative().flex().child(
-        color_swatch_button(
-            ("chart_color_picker", setting as usize),
-            setting.label(),
-            cell.value,
-            open_picker.is_some(),
-            theme,
-        )
-        .disabled(!enabled)
-        .on_press(move |_, window, cx| {
-            toggle.update(cx, |terminal, terminal_cx| {
-                terminal.toggle_chart_color_picker(setting, &current, window, terminal_cx);
-            });
-        }),
-    );
+    let mut control = div()
+        .relative()
+        .flex()
+        .debug_selector(move || format!("chart_color_{setting:?}"))
+        .child(
+            Button::compact_secondary(("chart_color_picker", setting as usize), theme)
+                .w(design_rems(CHART_CONTROL_WIDTH))
+                .open(open_picker.is_some())
+                .aria_label(setting.label())
+                .leading(color_swatch_dot(cell.value, theme).size(design_rems(12.0)))
+                .when(cell.value.len() == 9, |button| {
+                    button.gap_1().px_1().text_size(design_rems(11.0))
+                })
+                .child(
+                    div()
+                        .whitespace_nowrap()
+                        .child(cell.value.to_ascii_uppercase()),
+                )
+                .disabled(!enabled)
+                .on_press(move |_, window, cx| {
+                    toggle.update(cx, |terminal, terminal_cx| {
+                        terminal.toggle_chart_color_picker(setting, &current, window, terminal_cx);
+                    });
+                }),
+        );
     if let Some(picker) = open_picker {
         let apply = ui.terminal.clone();
         let apply_menu = ui.menu.clone();
@@ -2748,11 +2767,11 @@ fn settings_pair_captions(
 ) -> AnyElement {
     let caption = |text: &'static str| {
         div()
-            .w(design_rems(SETTINGS_PAIR_COLUMN_WIDTH))
+            .w(design_rems(CHART_CONTROL_WIDTH))
             .flex_none()
             .text_center()
             .text_xs()
-            .text_color(gpui_color(theme.colors.text_tertiary))
+            .text_color(gpui_color(theme.colors.text_dim))
             .child(text)
     };
     div()
@@ -2784,7 +2803,7 @@ fn settings_color_pair_row(
     let visible = switch.part_visible();
     let column = |cell| {
         div()
-            .w(design_rems(SETTINGS_PAIR_COLUMN_WIDTH))
+            .w(design_rems(CHART_CONTROL_WIDTH))
             .flex_none()
             .flex()
             .justify_center()
@@ -2855,19 +2874,17 @@ fn settings_select(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> 
         .min_w_0()
         .flex()
         .items_center()
-        .gap_2()
+        .gap_1()
         .children(current.and_then(|&(_, _, action)| settings_choice_glyph(action, theme)))
         .child(
             div()
                 .truncate()
-                .text_sm()
-                .text_color(gpui_color(theme.colors.text_primary))
+                .text_xs()
                 .child(current.map_or("", |(choice, _, _)| *choice)),
         );
     let toggle = ui.terminal.clone();
     let id = row.id;
-    let trigger = Button::new(id, theme)
-        .variant(ButtonVariant::Secondary)
+    let trigger = Button::compact_secondary(id, theme)
         .trigger()
         .full_width()
         .open(open)
@@ -2882,7 +2899,8 @@ fn settings_select(ui: SettingsUi<'_>, row: ChoiceRow, choices: Choices<'_>) -> 
         });
     let panel = open.then(|| settings_choice_panel(ui, id, choices));
     div()
-        .w(design_rems(SETTINGS_CONTROL_WIDTH))
+        .debug_selector(move || format!("chart_select_{id}"))
+        .w(design_rems(CHART_CONTROL_WIDTH))
         .flex_none()
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .child(

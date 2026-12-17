@@ -3915,6 +3915,40 @@ mod timeframe_input {
     }
 
     #[gpui::test]
+    fn chart_settings_align_color_and_choice_pills_and_open_the_picker(cx: &mut TestAppContext) {
+        use crate::desktop::{ChartColorSetting, ChartSettingsSection};
+
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        publish_snapshot(&surface, cx);
+        let menu = pane_context_menu(&terminal, &surface, cx);
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.finish_chart_context_menu(menu, ChartContextAction::Settings, window, cx);
+            terminal.set_chart_settings_section(ChartSettingsSection::Canvas, cx);
+        });
+        cx.run_until_parked();
+        let background = cx
+            .debug_bounds("chart_color_Background")
+            .expect("background");
+        let style = cx
+            .debug_bounds("chart_select_grid_style")
+            .expect("grid style");
+        assert_eq!(background.size, gpui::size(px(104.0), px(28.0)));
+        assert_eq!(style.size, background.size);
+        assert_eq!(style.origin.x, background.origin.x);
+        cx.simulate_click(background.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.read(|cx| {
+            terminal
+                .read(cx)
+                .chart_menus
+                .color_picker_shows(ChartColorSetting::Background)
+        }));
+    }
+
+    #[gpui::test]
     fn chart_actions_align_the_price_capture_and_paired_splits(cx: &mut TestAppContext) {
         let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
         let (terminal, _additions, cx) = tabbed_terminal_harness(cx);

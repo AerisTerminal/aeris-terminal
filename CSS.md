@@ -310,6 +310,11 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
 
 ### Critical Button Rules
 
+- In Chart settings, use compact secondary pills for color values and dropdown triggers.
+  Use `--radius-full`, 28px height, 8px horizontal padding and regular 12px text.
+  Color and dropdown controls are 104px wide. Eight-digit hex values use 11px text and 4px
+  padding to keep the alpha channel visible. Sidebar tabs retain `--radius-df`.
+
 - **Disabled cursor & hover guard**: Never put `pointer-events: none` on disabled buttons or inputs.
   Always set `cursor: not-allowed` and guard all `:hover` and `:active` rules with `:not(:disabled)`
   so hovering a disabled button shows the `not-allowed` cursor without changing its look.

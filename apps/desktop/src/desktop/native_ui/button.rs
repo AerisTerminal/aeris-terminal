@@ -509,11 +509,20 @@ impl Button {
         self
     }
 
-    /// A `--radius-full` pill instead of the default radius. Only the header symbol selector
-    /// takes it; every other button keeps `--radius-df`.
+    /// A `--radius-full` pill for symbol and settings controls.
     pub(crate) fn pill(mut self) -> Self {
         self.flags.set(ButtonFlags::PILL, true);
         self
+    }
+
+    /// Chart settings keeps the default 28px hit target with a compact label.
+    pub(crate) fn compact_secondary(id: impl Into<ElementId>, theme: &AerisTheme) -> Self {
+        Self::new(id, theme)
+            .variant(ButtonVariant::Secondary)
+            .pill()
+            .px_2()
+            .text_xs()
+            .font_weight(platform_font_weight(TypographyRole::Normal))
     }
 
     pub(crate) fn full_width(mut self) -> Self {
@@ -1120,6 +1129,19 @@ mod tests {
         );
         assert_eq!(ButtonSize::default(), ButtonSize::Default);
         assert_eq!(ButtonVariant::default(), ButtonVariant::Default);
+    }
+
+    #[test]
+    fn chart_settings_controls_use_full_radius_at_default_height() {
+        for theme in [AerisTheme::light(), AerisTheme::dark()] {
+            let button = super::Button::compact_secondary("chart_setting", &theme);
+            assert_eq!(button.variant, ButtonVariant::Secondary);
+            assert_eq!(button.size, ButtonSize::Default);
+            assert_eq!(
+                button.radius(),
+                px(f32::from(RadiusToken::Full.logical_pixels()))
+            );
+        }
     }
 
     #[test]
