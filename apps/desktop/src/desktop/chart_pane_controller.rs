@@ -222,7 +222,7 @@ impl ChartPaneController {
 
     pub(super) fn settled_chart_generation(&self) -> Option<u64> {
         self.displayed_generation.filter(|generation| {
-            self.pending_selection.is_none() && *generation == self.current_generation
+            self.pending_selection.is_none() && self.accept_publication(*generation)
         })
     }
 
