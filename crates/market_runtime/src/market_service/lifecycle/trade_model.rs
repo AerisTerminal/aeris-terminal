@@ -14,6 +14,11 @@ enum TradeHistoryMode {
     LiveOnly,
 }
 
+enum TradeHistoryBoundary {
+    CoveredThrough(i64),
+    OpaqueForming(i64),
+}
+
 pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) clock: Arc<dyn clock::Clock>,
     pub(in crate::market_service) calendar: calendar::MarketCalendarService,
@@ -37,8 +42,7 @@ pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) forming_tail_sequence: Option<u64>,
     pub(in crate::market_service) live_session_generation: Option<u64>,
     pub(in crate::market_service) last_trade_sequence: Option<u64>,
-    pub(in crate::market_service) history_boundary_unix_nanos: i64,
-    pub(in crate::market_service) opaque_forming: bool,
+    history_boundary: TradeHistoryBoundary,
     pub(in crate::market_service) last_publication_at: Instant,
     pub(in crate::market_service) last_trade_at: Option<Instant>,
     /// Stall recoveries since the last trade; the watchdog waits longer after each.
@@ -142,8 +146,7 @@ impl TradeModel {
             forming_tail_sequence: None,
             live_session_generation: None,
             last_trade_sequence: None,
-            history_boundary_unix_nanos: i64::MIN,
-            opaque_forming: false,
+            history_boundary: TradeHistoryBoundary::CoveredThrough(i64::MIN),
             last_trade_at: None,
             quiet_stall_recoveries: 0,
             history_mode: TradeHistoryMode::Covering,
@@ -160,8 +163,7 @@ impl TradeModel {
         self.forming_tail_sequence = None;
         self.live_session_generation = None;
         self.last_trade_sequence = None;
-        self.history_boundary_unix_nanos = i64::MIN;
-        self.opaque_forming = false;
+        self.history_boundary = TradeHistoryBoundary::CoveredThrough(i64::MIN);
         self.last_publication_at = self.clock.monotonic();
         self.last_trade_at = None;
         self.quiet_stall_recoveries = 0;
@@ -193,7 +195,7 @@ impl TradeModel {
             match self.apply_trade(&trade) {
                 Ok(changed) => self.dirty |= changed,
                 Err(error) => {
-                    if self.opaque_forming {
+                    if self.has_opaque_forming() {
                         self.buffered.append(&mut buffered);
                     }
                     return Err(error);
@@ -215,8 +217,7 @@ impl TradeModel {
         self.quantity_scale = quantity_scale;
         self.forming_tail_sequence = None;
         self.bars.clear();
-        self.history_boundary_unix_nanos = i64::MIN;
-        self.opaque_forming = false;
+        self.history_boundary = TradeHistoryBoundary::CoveredThrough(i64::MIN);
         self.live_session_generation = None;
         self.last_trade_sequence = None;
         self.last_publication_at = self.clock.monotonic();
@@ -272,15 +273,14 @@ impl TradeModel {
         self.forming_tail_sequence = forming.as_ref().map(|forming| forming.bar.source_sequence);
         self.bars = working;
         // The exact before-open cutoff declares a display-only forming sample.
-        self.opaque_forming = matches!(self.cadence, TradeLiveCadence::Fixed { .. })
+        let boundary = handoff_boundary_unix_nanos.unwrap_or(last_bar_boundary);
+        self.history_boundary = if matches!(self.cadence, TradeLiveCadence::Fixed { .. })
             && forming.is_some()
-            && handoff_boundary_unix_nanos == Some(last_bar_boundary.saturating_sub(1));
-        self.history_boundary_unix_nanos = if self.opaque_forming {
-            handoff_boundary_unix_nanos.unwrap_or(last_bar_boundary)
+            && handoff_boundary_unix_nanos == Some(last_bar_boundary.saturating_sub(1))
+        {
+            TradeHistoryBoundary::OpaqueForming(boundary)
         } else {
-            handoff_boundary_unix_nanos
-                .unwrap_or(last_bar_boundary)
-                .max(last_bar_boundary)
+            TradeHistoryBoundary::CoveredThrough(boundary.max(last_bar_boundary))
         };
         self.live_session_generation = None;
         self.last_trade_sequence = None;
@@ -373,6 +373,13 @@ impl TradeModel {
             .saturating_mul(1_000_000)
     }
 
+    pub(in crate::market_service) fn has_opaque_forming(&self) -> bool {
+        matches!(
+            self.history_boundary,
+            TradeHistoryBoundary::OpaqueForming(_)
+        )
+    }
+
     pub(in crate::market_service) fn is_live_only(&self) -> bool {
         self.history_mode == TradeHistoryMode::LiveOnly
     }
@@ -455,42 +462,13 @@ impl TradeModel {
         trade: &MarketTrade,
     ) -> Result<bool, String> {
         trade.validate().map_err(|error| error.to_string())?;
-        if trade.metadata.provider_id != self.series.provider_id
-            || trade.metadata.instrument_id != self.series.instrument_id
-            || trade.metadata.entitlement_id != self.series.entitlement_id
-        {
+        let Some(exchange_nanos) = self.eligible_trade_timestamp(trade)? else {
             return Ok(false);
-        }
-        if let Some(session_generation) = self.live_session_generation
-            && session_generation != trade.metadata.session_generation
-        {
-            return Err("Trade-built live session generation changed".to_string());
-        }
-        if self
-            .last_trade_sequence
-            .is_some_and(|sequence| trade.metadata.source_sequence <= sequence)
-        {
-            return Ok(false);
-        }
-        // Bars are stamped on the history clock, so live trades bucket on it too.
-        let exchange_nanos = trade
-            .metadata
-            .timestamps
-            .history_clock_unix_nanos()
-            .ok_or_else(|| "Trade-built live trade has no history-clock timestamp".to_string())?;
-        // An ingestion ordinal can advance while exchange-clock order moves
-        // backward. Keep the history fence after the first live print for
-        // fixed periods, where the seed accounts for whole clock ranges.
-        let time_fence = matches!(self.cadence, TradeLiveCadence::Fixed { .. });
-        if (time_fence || self.last_trade_sequence.is_none())
-            && exchange_nanos <= self.history_boundary_unix_nanos
-        {
-            return Ok(false);
-        }
+        };
         let Some(last) = self.bars.last().copied() else {
             return self.start_live_only_bar(trade, exchange_nanos);
         };
-        if self.opaque_forming {
+        if self.has_opaque_forming() {
             // Keep displaying the native sample, but don't add any uncertain
             // prints to its possibly overlapping volume. Once it closes,
             // covering history settles it and the buffered next bucket.
@@ -534,6 +512,44 @@ impl TradeModel {
         };
         self.commit_trade_bar(last, next, trade)?;
         Ok(true)
+    }
+
+    fn eligible_trade_timestamp(&self, trade: &MarketTrade) -> Result<Option<i64>, &'static str> {
+        if trade.metadata.provider_id != self.series.provider_id
+            || trade.metadata.instrument_id != self.series.instrument_id
+            || trade.metadata.entitlement_id != self.series.entitlement_id
+        {
+            return Ok(None);
+        }
+        if let Some(session_generation) = self.live_session_generation
+            && session_generation != trade.metadata.session_generation
+        {
+            return Err("Trade-built live session generation changed");
+        }
+        if self
+            .last_trade_sequence
+            .is_some_and(|sequence| trade.metadata.source_sequence <= sequence)
+        {
+            return Ok(None);
+        }
+        // Bars are stamped on the history clock, so live trades bucket on it too.
+        let exchange_nanos = trade
+            .metadata
+            .timestamps
+            .history_clock_unix_nanos()
+            .ok_or("Trade-built live trade has no history-clock timestamp")?;
+        // An ingestion ordinal can advance while exchange-clock order moves
+        // backward. Keep the history fence after the first live print for
+        // fixed periods, where the seed accounts for whole clock ranges.
+        let time_fence = matches!(self.cadence, TradeLiveCadence::Fixed { .. });
+        let boundary = match self.history_boundary {
+            TradeHistoryBoundary::CoveredThrough(boundary)
+            | TradeHistoryBoundary::OpaqueForming(boundary) => boundary,
+        };
+        if (time_fence || self.last_trade_sequence.is_none()) && exchange_nanos <= boundary {
+            return Ok(None);
+        }
+        Ok(Some(exchange_nanos))
     }
 
     /// Anchors the first bar of a live-only series; every later bar follows

@@ -405,7 +405,7 @@ impl SeriesLifecycle {
             return;
         };
         trade.dirty = false;
-        if !trade.opaque_forming {
+        if !trade.has_opaque_forming() {
             trade.buffered.clear();
         }
         trade.pending_publications.clear();

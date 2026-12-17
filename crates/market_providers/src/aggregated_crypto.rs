@@ -1513,6 +1513,20 @@ impl AggregatedLiveBar {
         }
     }
 
+    fn has_repairable_trades(&self) -> bool {
+        self.closed.iter().any(|(_, ordering)| {
+            ordering
+                .ids
+                .as_ref()
+                .is_some_and(|ids| ids.len() < TRADE_IDS_PER_REPAIR_BUCKET)
+        }) || (self.coverage != BucketCoverage::Partial
+            && self
+                .ordering
+                .as_ref()
+                .and_then(|ordering| ordering.ids.as_ref())
+                .is_some())
+    }
+
     fn repair_closed(&mut self, print: CandlePrint<'_>) -> Option<(MarketBar, MarketBar)> {
         let open_nanos = bucket_open_unix_nanos(print.ts_nanos, self.period);
         let (bar, ordering) = self
@@ -2622,28 +2636,14 @@ fn collect_trade_backfill_jobs(
     let mut marked_coinbase = Vec::new();
 
     for (symbol, state) in states {
-        let closed_bucket_ids = state.live_bars.values().any(|series| {
-            series.closed.iter().any(|(_, ordering)| {
-                ordering
-                    .ids
-                    .as_ref()
-                    .is_some_and(|ids| ids.len() < TRADE_IDS_PER_REPAIR_BUCKET)
-            })
-        });
-        let forming_bucket_ids = state.live_bars.values().any(|series| {
-            series.coverage != BucketCoverage::Partial
-                && series
-                    .ordering
-                    .as_ref()
-                    .and_then(|ordering| ordering.ids.as_ref())
-                    .is_some()
-        });
         if !demand
             .trades
             .iter()
             .any(|trade| trade.provider_symbol == *symbol)
-            && !closed_bucket_ids
-            && !forming_bucket_ids
+            && !state
+                .live_bars
+                .values()
+                .any(AggregatedLiveBar::has_repairable_trades)
         {
             continue;
         }
