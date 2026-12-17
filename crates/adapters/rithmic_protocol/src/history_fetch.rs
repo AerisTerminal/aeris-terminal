@@ -300,7 +300,7 @@ impl RithmicHistoryClient {
                 start_unix_nanos: plan.replay.range.start_unix_nanos,
                 end_unix_nanos: tail.range.start_unix_nanos,
             },
-        );
+        )?;
         plan.replay = tail;
         Some(entry.bars.clone())
     }
@@ -935,12 +935,12 @@ fn cache_interior_repairs(
     interval_seconds: u32,
     cached: &[MarketBar],
     window: HistoryRange,
-) -> Vec<CacheRepair> {
+) -> Option<Vec<CacheRepair>> {
     let Some(calendar) = ExchangeCalendar::for_code(venue) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let width = i64::from(interval_seconds) * NANOS_PER_SECOND;
-    cached
+    let repairs = cached
         .windows(2)
         .rev()
         .filter_map(|pair| {
@@ -968,8 +968,12 @@ fn cache_interior_repairs(
                 limit: NonZeroUsize::new(count)?,
             })
         })
-        .take(MAXIMUM_CACHE_REPAIR_RANGES)
-        .collect()
+        .take(MAXIMUM_CACHE_REPAIR_RANGES + 1)
+        .collect::<Vec<_>>();
+    // Quiet intervals can keep the same newest holes visible on every switch.
+    // If a bounded tail sweep can't cover all candidates, use the original
+    // bounded full replay rather than starving older real gaps indefinitely.
+    (repairs.len() <= MAXIMUM_CACHE_REPAIR_RANGES).then_some(repairs)
 }
 
 fn fetch_cache_repairs(

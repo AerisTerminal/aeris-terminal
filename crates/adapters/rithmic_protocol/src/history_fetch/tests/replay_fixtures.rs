@@ -14,6 +14,7 @@ const FORMING_OPEN: i32 = SESSION_CLOSE + 84 * 60;
 #[derive(Default)]
 struct CmeHistoryFixture {
     requests: Vec<HistoryCollectionRequest>,
+    quiet_opens: [i32; 4],
 }
 
 impl RithmicHistoryTransport for CmeHistoryFixture {
@@ -31,7 +32,9 @@ impl RithmicHistoryTransport for CmeHistoryFixture {
         let bars = (-20..0)
             .chain(60..132)
             .filter(|offset| offset % period == 0)
-            .map(|offset| SESSION_CLOSE + 60 * offset + 60 * period)
+            .map(|offset| SESSION_CLOSE + 60 * offset)
+            .filter(|open| period != 1 || !self.quiet_opens.contains(open))
+            .map(|open| open + 60 * period)
             .filter(|marker| (request.start_seconds..=request.finish_seconds).contains(marker))
             .take(request.maximum_bars.get())
             .map(|marker| fixture_bar(&request, marker, period))
@@ -136,6 +139,46 @@ fn timeframe_return_repairs_missing_bar_but_keeps_cme_maintenance_close() {
     assert_eq!(repair.start_seconds, MISSING_OPEN - 60);
     assert_eq!(repair.finish_seconds, MISSING_OPEN + 120);
     assert_eq!(fixture.requests.len(), 2, "tail plus one bounded repair");
+}
+
+#[test]
+fn quiet_recent_cme_intervals_cannot_starve_an_older_hole_across_switches() {
+    let mut fixture = CmeHistoryFixture {
+        quiet_opens: [81, 92, 103, 114].map(|minute| SESSION_CLOSE + 60 * minute),
+        ..Default::default()
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let (control, _, _) = collect_replay(&mut fixture, &plan(ChartInterval::Minute1), None, &stop)
+        .expect("uninterrupted history");
+    let mut client = switched_cache(&control);
+    let mut returned_bars = Vec::new();
+    for _ in 0..2 {
+        collect_replay(&mut fixture, &plan(ChartInterval::Minute5), None, &stop)
+            .expect("switch away");
+        fixture.requests.clear();
+        let mut returned = plan(ChartInterval::Minute1);
+        let prefix = client.cached_prefix(&mut returned, 60);
+        (returned_bars, _, _) =
+            collect_replay(&mut fixture, &returned, prefix.as_deref(), &stop).expect("switch back");
+        assert!(fixture.requests.len() <= 1 + MAXIMUM_CACHE_REPAIR_RANGES);
+        let instrument = installed(1);
+        client.bar_cache.as_mut().expect("cached").store_closed(
+            &instrument.venue_id,
+            &instrument.provider_symbol,
+            60,
+            (2, 0),
+            &returned_bars,
+        );
+    }
+    assert_eq!(
+        returned_bars, control,
+        "quiet intervals can't hide the older provider bar"
+    );
+    assert!(
+        returned_bars
+            .iter()
+            .any(|bar| bar.exchange_timestamp_seconds == i64::from(MISSING_OPEN))
+    );
 }
 
 struct FormingHistoryFixture {
