@@ -28,6 +28,13 @@ run skips sign-in, takes an exclusive per-root instance lock, and never touches 
 folder or vault entries, migrates legacy state, writes installed-app identity or runs updates.
 Delete the folder when the run is finished.
 
+### Windows release tooling
+
+Maintainers build and sign Windows installers locally with
+[`tools/release/publish_update.ps1`](tools/release/publish_update.ps1). The script calls the
+release packager and uses the [Inno Setup installer definition](tools/windows/aeris_setup.iss).
+See the script's help for prerequisites and staging or production options. CI does not run it.
+
 ## Project layout
 
 - `apps/desktop`: the native application and its composition root
