@@ -12,13 +12,14 @@ use std::{
 use crate::{
     InstrumentContractMetadata, InstrumentDescriptor, RITHMIC_APPLICATION_NAME,
     RITHMIC_LOGIN_VAULT_KEY, RITHMIC_VAULT_SERVICE, RithmicApplication, RithmicCredentialBytes,
-    RithmicHistorySessionTransport, RithmicLoginRevision, RithmicProviderInstrument,
-    RithmicSession, RithmicSessionLimits,
+    RithmicHistorySessionTransport, RithmicHistoryTransport, RithmicLoginRevision,
+    RithmicProviderInstrument, RithmicSession, RithmicSessionLimits,
     bar_cache::RithmicBarCache,
     collect_rithmic_chart_history, collect_rithmic_footprint_ticks,
     collect_rithmic_session_history, collect_rithmic_trade_history, rithmic_chart_aggregation,
     tick_cache::{CachedTick, MAXIMUM_CACHED_TICKS_PER_SYMBOL, RithmicTickCache},
 };
+use aeris_instruments::calendar::ExchangeCalendar;
 use aeris_market_data::{
     BarPeriod, BarSeriesKey, ChartAggregation, ChartInterval, EventMetadata, MarketBar,
     MarketTrade, QualifiedTimestamp, RithmicChartAggregation, RithmicDailyAggregation,
@@ -49,6 +50,8 @@ const MINIMUM_HISTORY_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 /// Maximum gap (seconds) between the newest cached closed bar and now for a
 /// fast tail-only history refresh instead of a full lookback replay.
 const BAR_CACHE_TAIL_MAX_GAP_SECONDS: i64 = 24 * 60 * 60;
+/// A switch may issue only this many additional, disjoint cache repair requests.
+const MAXIMUM_CACHE_REPAIR_RANGES: usize = 4;
 
 #[derive(Clone, Copy)]
 struct FootprintSession {
@@ -281,13 +284,24 @@ impl RithmicHistoryClient {
                 plan.instrument.descriptor.quantity_scale,
             ),
         )?;
-        plan.replay = build_bar_cache_tail_envelope(
+        let tail = build_bar_cache_tail_envelope(
             plan.replay,
             interval_seconds,
             entry.covered_end_seconds,
             entry.bars.len(),
             plan.maximum_visible_bars,
         )?;
+        let visible_start = entry.bars.len().saturating_sub(plan.maximum_visible_bars);
+        plan.cache_repairs = cache_interior_repairs(
+            &plan.instrument.descriptor.venue_id,
+            interval_seconds,
+            &entry.bars[visible_start..],
+            HistoryRange {
+                start_unix_nanos: plan.replay.range.start_unix_nanos,
+                end_unix_nanos: tail.range.start_unix_nanos,
+            },
+        );
+        plan.replay = tail;
         Some(entry.bars.clone())
     }
 
@@ -774,6 +788,7 @@ struct PreparedHistoryPlan {
     instrument: RithmicProviderInstrument,
     interval: ChartInterval,
     replay: ReplayEnvelope,
+    cache_repairs: Vec<CacheRepair>,
     maximum_visible_bars: usize,
 }
 
@@ -795,6 +810,7 @@ fn prepare_history_plan(
         instrument,
         interval,
         replay,
+        cache_repairs: Vec::new(),
         maximum_visible_bars,
     })
 }
@@ -905,8 +921,85 @@ fn validate_history_identity(
 
 type ReplayResult = (Vec<MarketBar>, Option<FormingBar>, i64);
 
+#[derive(Clone, Copy)]
+struct CacheRepair {
+    range: HistoryRange,
+    limit: NonZeroUsize,
+}
+
+/// Repair only bounded holes bracketed by actual bars of the same CME trading
+/// day. Crossing a daily or weekend closure is not evidence of missing data;
+/// an empty replay inside a session also never implies a bar should be invented.
+fn cache_interior_repairs(
+    venue: &str,
+    interval_seconds: u32,
+    cached: &[MarketBar],
+    window: HistoryRange,
+) -> Vec<CacheRepair> {
+    let Some(calendar) = ExchangeCalendar::for_code(venue) else {
+        return Vec::new();
+    };
+    let width = i64::from(interval_seconds) * NANOS_PER_SECOND;
+    cached
+        .windows(2)
+        .rev()
+        .filter_map(|pair| {
+            let [left, right] = pair else { return None };
+            if calendar.trading_day(left.exchange_timestamp_seconds)
+                != calendar.trading_day(right.exchange_timestamp_seconds)
+            {
+                return None;
+            }
+            let start = left.exchange_timestamp_unix_nanos.checked_add(width)?;
+            let end = right
+                .exchange_timestamp_unix_nanos
+                .min(window.end_unix_nanos);
+            if start < window.start_unix_nanos || start >= end {
+                return None;
+            }
+            let count = usize::try_from((end - start) / width)
+                .ok()?
+                .checked_add(4)?;
+            (count <= MAXIMUM_REPLAY_BARS).then_some(CacheRepair {
+                range: HistoryRange {
+                    start_unix_nanos: start,
+                    end_unix_nanos: end,
+                },
+                limit: NonZeroUsize::new(count)?,
+            })
+        })
+        .take(MAXIMUM_CACHE_REPAIR_RANGES)
+        .collect()
+}
+
+fn fetch_cache_repairs(
+    transport: &mut impl RithmicHistoryTransport,
+    plan: &PreparedHistoryPlan,
+    bars: &mut Vec<MarketBar>,
+    stop: &Arc<AtomicBool>,
+) -> Result<(), HistoryPlanError> {
+    for repair in &plan.cache_repairs {
+        if stop.load(Ordering::Acquire) {
+            return Err(HistoryPlanError(
+                "Rithmic history request was cancelled".into(),
+            ));
+        }
+        bars.extend(
+            collect_rithmic_chart_history(
+                transport,
+                &plan.instrument,
+                plan.interval,
+                repair.range,
+                repair.limit,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+    }
+    Ok(())
+}
+
 fn fetch_replay_bars(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     stop: &Arc<AtomicBool>,
 ) -> Result<(Vec<MarketBar>, Option<MarketBar>), HistoryPlanError> {
@@ -979,7 +1072,7 @@ fn fetch_replay_bars(
 /// cached-bar merge) and returns closed history, the open period, and the
 /// handoff boundary.
 fn collect_replay(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     cached_bars: Option<&[MarketBar]>,
     stop: &Arc<AtomicBool>,
@@ -988,6 +1081,7 @@ fn collect_replay(
     let maximum_visible_bars = plan.maximum_visible_bars;
     let replay = plan.replay;
     if let Some(cached) = cached_bars {
+        fetch_cache_repairs(transport, plan, &mut bars, stop)?;
         let mut merged = BTreeMap::<i64, MarketBar>::new();
         for bar in cached {
             merged.insert(bar.exchange_timestamp_unix_nanos, *bar);
@@ -1041,7 +1135,7 @@ fn empty_replay_result(replay: ReplayEnvelope) -> (Vec<MarketBar>, Option<Formin
 /// before it is already inside what is returned here, and replaying it would
 /// count it twice.
 fn split_forming_period(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     bars: &mut Vec<MarketBar>,
     open_session: Option<MarketBar>,
@@ -1098,7 +1192,7 @@ fn split_forming_period(
 }
 
 fn split_time_bucket(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     bars: &mut Vec<MarketBar>,
     closed_before_unix_nanos: i64,
@@ -1159,7 +1253,7 @@ fn split_time_bucket(
 /// `bucket_open_unix_nanos` and returns the exact exchange-clock end of the
 /// newest folded sub-bar as the live-handoff boundary (never local wall time).
 fn forming_time_bucket_hierarchical(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     bucket_open_unix_nanos: i64,
     source_sequence: u64,
@@ -1218,7 +1312,7 @@ fn forming_time_bucket_hierarchical(
 }
 
 fn append_minute_tail(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     instrument: &RithmicProviderInstrument,
     bucket_open_secs: i64,
     minute_end_secs: i64,
@@ -1262,7 +1356,7 @@ fn append_minute_tail(
 }
 
 fn append_second_tail(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     instrument: &RithmicProviderInstrument,
     second_start_secs: i64,
     end_secs: i64,
@@ -1358,7 +1452,7 @@ fn fold_sub_bars_into_forming_bar(
 /// must have been missed. Guessing there would put a fabricated candle on the
 /// chart, which is worse than opening the bundle on the next live trade.
 fn forming_tick_bundle(
-    transport: &mut RithmicHistorySessionTransport,
+    transport: &mut impl RithmicHistoryTransport,
     instrument: &RithmicProviderInstrument,
     trades_per_bar: u32,
     after_unix_nanos: i64,
@@ -1827,6 +1921,8 @@ mod tests {
             contract: None,
         }
     }
+
+    mod replay_fixtures;
 
     #[test]
     fn retained_instrument_metadata_is_valid_for_newer_history_generation() {
