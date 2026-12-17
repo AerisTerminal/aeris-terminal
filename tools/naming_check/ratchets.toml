@@ -21,7 +21,7 @@ aeris_release_lifecycle = 95
 aeris_release_packager = 25
 aeris_rithmic_protocol_adapter = 68
 aeris_study_sdk = 11
-aeris_trading_runtime = 488
+aeris_trading_runtime = 487
 
 [let_underscore]
 aeris_account_runtime = 7
