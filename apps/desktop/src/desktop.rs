@@ -3156,11 +3156,6 @@ fn first_selectable_instrument_index(entries: &[InstrumentMenuEntry]) -> Option<
         .position(|entry| matches!(entry.action, InstrumentMenuAction::Select(_)))
 }
 
-#[cfg(test)]
-fn counted(count: usize, singular: &str, plural: &str) -> String {
-    format!("{count} {}", if count == 1 { singular } else { plural })
-}
-
 struct HeaderState {
     theme: AerisTheme,
     provider: ProviderId,

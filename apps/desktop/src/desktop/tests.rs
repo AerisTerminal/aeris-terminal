@@ -18,7 +18,7 @@ use super::{
     chart_time_seconds_from_unix_nanos, chrome_menu_extent, chrome_overlay_progress,
     chrome_typeahead_char_from, claim_once, clamp_anchored_menu_left,
     clamp_chart_context_menu_origin, clamp_price_axis_menu_origin, clamped_side_panel_width,
-    connection_presentation, connectivity_chart_state, counted, current_instrument_menu_index,
+    connection_presentation, connectivity_chart_state, current_instrument_menu_index,
     desktop_key_bindings, durable_workspace_viewport, first_selectable_instrument_index,
     fullscreen_escape_command, gpui_color, instrument_row_highlighted, instrument_selector_label,
     instrument_target_after_close, overlay_height, price_axis_flyout_rows, price_axis_root_rows,
