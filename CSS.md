@@ -17,22 +17,24 @@ tokens outside this block.
 ```css
 /* ======================================================================
    AERIS DESIGN SYSTEM — TOKENIZED PALETTE
-   Light is the base theme (:root). Dark applies inside .dark.
+   Light is the base theme (:root). Dark applies inside .dark or [data-theme="dark"].
    Any token omitted from .dark keeps its light value in both themes.
    ====================================================================== */
 
 :root {
   /* Surfaces */
   --surface-primary: #ffffff;
-  --surface-secondary: #eeeeee;
-  --surface-control: #f5f6f7;
+  --surface-secondary: #f5f5f5;
+  --bg-page-body: #f5f5f5;
+  --overlay: transparent;
+  --page-background: var(--bg-page-body);
 
   /* Borders */
   --border-width: 1px;
   --border-primary: #c3c3c3;
   --border-primary-hover: #9b9b9b;
   --border-secondary: #c3c3c3;
-  --border-secondary-hover: #8a8a8a;
+  --border-secondary-hover: #a3a3a3;
 
   /* Text */
   --text-primary: #222222;
@@ -48,8 +50,8 @@ tokens outside this block.
   /* Interaction fills */
   --hover-bg: #f2f2f2;
   --active-bg: #ebebeb;
-  --hover-bg-secondary: #dcdcdc;
-  --active-bg-secondary: #d0d0d0;
+  --hover-bg-secondary: #e8e8e8;
+  --active-bg-secondary: #dedede;
   --disabled-bg: #f0f0f0;
 
   /* Primary and focus */
@@ -67,15 +69,15 @@ tokens outside this block.
   --danger-disabled: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
   --danger-disabled-foreground: color-mix(in srgb, var(--danger) 65%, var(--surface-primary));
   --danger-ring: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
-  --danger-foreground: #ffffff;
+  --danger-foreground: var(--text-inverse);
   --warning: #ff6900;
   --warning-hover: #e05c00;
-  --warning-foreground: #ffffff;
+  --warning-foreground: var(--text-inverse);
   --warning-subtle: color-mix(in srgb, var(--warning) 12%, var(--surface-primary));
 
   /* Inverse button */
   --button-inverse-bg: #0b110d;
-  --button-inverse-text: #ffffff;
+  --button-inverse-text: var(--text-inverse);
   --button-inverse-hover: #252d2b;
 
   /* Tones */
@@ -111,23 +113,28 @@ tokens outside this block.
   /* Radius */
   --radius-xs: 1px;
   --radius-sm: 2px;
-  --radius-df: 3px;
+  --radius-df: 4px;
   --radius-lg: 4px;
   --radius-xl: 6px;
   --radius-full: 9999px;
 }
 
-.dark {
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --overlay: #00000099;
+
   /* Surfaces */
-  --surface-primary: #000000;
-  --surface-secondary: #1c1c1c;
-  --surface-control: #191917;
+  --surface-primary: #141414;
+  --surface-secondary: #2e2e2e;
+  --bg-page-body: #0b0b0b;
+  --page-background: var(--bg-page-body);
 
   /* Borders */
   --border-primary: #333333;
   --border-primary-hover: #444444;
   --border-secondary: #555555;
-  --border-secondary-hover: #888888;
+  --border-secondary-hover: #666666;
 
   /* Text */
   --text-primary: #eeeeee;
@@ -139,8 +146,8 @@ tokens outside this block.
   /* Interaction fills */
   --hover-bg: #272727;
   --active-bg: #2e2e2e;
-  --hover-bg-secondary: #262626;
-  --active-bg-secondary: #303030;
+  --hover-bg-secondary: #3b3b3b;
+  --active-bg-secondary: #444444;
   --disabled-bg: #1e1e1e;
 
   /* Primary and focus */
@@ -182,7 +189,7 @@ tokens outside this block.
 - **Naming**: Tokens follow `--group-role[-state]` (e.g. `--border-secondary-hover`). Non-CSS
   targets keep the exact same words and change only casing (Rust `border_secondary_hover`, JS
   `borderSecondaryHover`). Never rename tokens per platform.
-- **Themes**: Light is the base (`:root`). Dark applies inside any `.dark` container (`<html class="dark">` or always-dark sections). A token absent from `.dark` has the same value in both themes.
+- **Themes**: Light is the base (`:root`). Dark applies inside any `.dark` or `[data-theme="dark"]` container (`<html class="dark">` or always-dark sections). A token absent from `.dark` has the same value in both themes.
 - **Derived values**: `color-mix(in srgb, A p%, B)` mixes `p%` of `A` with `B` in sRGB (`transparent` as `B` means `A` at `p%` opacity). Non-CSS targets must compute the exact same result — never approximate with a different shade.
 - **References**: `var(--token)` resolves to that token's value in the active theme.
 
@@ -279,7 +286,7 @@ both themes:
 ## 5. Buttons & Links
 
 Seven button variants, and no others. All buttons share: `1px` (`--border-width`) border,
-`--radius-df` (`3px`) corners, `150ms` transitions, no shadow, Medium (`500`) label weight, and
+`--radius-df` (`4px`) corners, `150ms` transitions, no shadow, Medium (`500`) label weight, and
 `--ring-primary` border on `:focus-visible`.
 
 | Variant | Rest | Hover | Press / Open | Disabled | Use For |
@@ -329,7 +336,7 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
   - **Disabled (`aria-disabled="true"` / `:disabled`)**: both text AND icon sit on `--text-tertiary`
     with `cursor: not-allowed`, no hover fill, and skipped by keyboard/click handlers.
   - **Danger (`.ui-menu-item-danger`)**: `--text-danger` on both text and icon.
-  - **Row corners**: `--radius-df` (`3px`). **Shortcuts**: `--text-tertiary`. **Group labels**:
+  - **Row corners**: `--radius-df` (`4px`). **Shortcuts**: `--text-tertiary`. **Group labels**:
     `--text-secondary`, Regular (`400`), `12px`.
 
 ---
@@ -349,7 +356,7 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
   active items turn `--text-primary` with `--hover-bg` (`--hover-bg-secondary` when inside a
   `--surface-secondary` sidebar), and active items switch to Medium (`500`).
 - **Segmented controls**: `--border-primary` frame, `4px` padding, `--radius-df`; selected segment
-  uses `--surface-control` + `--text-primary`, unselected segments use `--text-dim` turning
+  uses `--active-bg` + `--text-primary`, unselected segments use `--text-dim` turning
   `--text-primary` on hover.
 
 ---
@@ -367,15 +374,15 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
   - Secondary dialog: `--surface-secondary` + `--border-secondary`, Cancel uses `.button-secondary`.
 - **Form inputs & selects**:
   - Sit on `--surface-secondary` with `--border-secondary` (hover: `--border-secondary-hover`),
-    `--radius-df` (`3px`), `--text-primary` value, `--text-secondary` placeholder, and
+    `--radius-df` (`4px`), `--text-primary` value, `--text-secondary` placeholder, and
     `--ring-primary` focus border.
   - Invalid (`aria-invalid="true"`): `--danger` border + `3px` `--danger-ring` halo (overrides
     focus outline).
   - Disabled: `--disabled-bg` fill, `--text-tertiary` text & icon, `cursor: not-allowed`.
 - **Tooltips (`.ui-tooltip`)**:
   - Strictly **inverse** of the active theme's primary surface and primary text, **no border**, and
-    **`--radius-df` (`3px`)** corners:
-    - Light theme: `#000000` background, `#eeeeee` text.
+    **`--radius-df` (`4px`)** corners:
+    - Light theme: `#141414` background, `#eeeeee` text.
     - Dark theme: `#ffffff` background, `#222222` text.
 
 ---
@@ -418,9 +425,11 @@ footprint tokens):
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| `--surface-primary` | `#ffffff` | `#000000` | Page background, primary cards, inner tiles inside secondary cards. |
-| `--surface-secondary` | `#eeeeee` | `#1c1c1c` | Raised cards, sidebars, panels, dialogs, popovers, menus, inputs, secondary buttons. |
-| `--surface-control` | `#f5f6f7` | `#191917` | Active segment of a segmented control. |
+| `--surface-primary` | `#ffffff` | `#141414` | Primary cards, inner tiles inside secondary cards. |
+| `--surface-secondary` | `#f5f5f5` | `#2e2e2e` | Raised cards, sidebars, panels, dialogs, popovers, menus, inputs, secondary buttons. |
+| `--bg-page-body` | `#f5f5f5` | `#0b0b0b` | Base page color. |
+| `--page-background` | `var(--bg-page-body)` | `var(--bg-page-body)` | Page canvas visible between panels and behind components. |
+| `--overlay` | `transparent` | `#00000099` | Dark overlay. |
 
 ### Borders
 
@@ -430,7 +439,7 @@ footprint tokens):
 | `--border-primary` | `#c3c3c3` | `#333333` | Edge of anything on `surface-primary` and all dividers, separators, and list rules. |
 | `--border-primary-hover` | `#9b9b9b` | `#444444` | Hover / active / open state of a `border-primary` edge. |
 | `--border-secondary` | `#c3c3c3` | `#555555` | Edge of anything on `surface-secondary` (secondary buttons, inputs, menus, dialogs, link cards). |
-| `--border-secondary-hover` | `#8a8a8a` | `#888888` | Hover / active / open state of a `border-secondary` edge. |
+| `--border-secondary-hover` | `#a3a3a3` | `#666666` | Hover / active / open state of a `border-secondary` edge. |
 
 ### Interaction Fills
 
@@ -438,8 +447,8 @@ footprint tokens):
 |---|---|---|---|
 | `--hover-bg` | `#f2f2f2` | `#272727` | Hover fill on `surface-primary` (buttons, tabs, icon tiles, rows). |
 | `--active-bg` | `#ebebeb` | `#2e2e2e` | Press / open / active fill on `surface-primary` (and active track tab). |
-| `--hover-bg-secondary` | `#dcdcdc` | `#262626` | Hover fill on `surface-secondary` (secondary buttons, menu rows, sidebar nav). |
-| `--active-bg-secondary` | `#d0d0d0` | `#303030` | Press / open / active fill on `surface-secondary`. |
+| `--hover-bg-secondary` | `#e8e8e8` | `#3b3b3b` | Hover fill on `surface-secondary` (secondary buttons, menu rows, sidebar nav). |
+| `--active-bg-secondary` | `#dedede` | `#444444` | Press / open / active fill on `surface-secondary`. |
 | `--disabled-bg` | `#f0f0f0` | `#1e1e1e` | Fill of disabled inputs and locked form controls. |
 
 ### Primary & Focus
@@ -515,7 +524,7 @@ footprint tokens):
 |---|---|---|
 | `--radius-xs` | `1px` | Chart bar tops. |
 | `--radius-sm` | `2px` | Small chart marks (not candles — candle bodies are square). |
-| `--radius-df` | `3px` | Default radius everywhere: buttons, inputs, tooltips, segmented controls, menu rows, icon tiles. |
+| `--radius-df` | `4px` | Default radius everywhere: buttons, inputs, tooltips, segmented controls, menu rows, icon tiles. |
 | `--radius-lg` | `4px` | Inner tiles, chart tiles, inset windows. |
 | `--radius-xl` | `6px` | Cards, panels, menus, popovers, dialogs, product windows. |
 | `--radius-full` | `9999px` | Pills, dots, avatars, toggle tracks, and track tabs (track + each tab). |
@@ -530,7 +539,7 @@ Use this directly alongside the tokenized palette from Section 1.
 /* Base rules */
 *, ::before, ::after { box-sizing: border-box; }
 body {
-  background: var(--surface-primary);
+  background: var(--page-background);
   color: var(--text-primary);
   font-weight: 400;
   -webkit-font-smoothing: antialiased;
@@ -562,12 +571,12 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
 
 /* Tooltips: inverse of the active theme's primary surface and primary text, no border, --radius-df. */
 .ui-tooltip {
-  background-color: #000000;
+  background-color: #141414;
   color: #eeeeee;
   border: 0;
   border-radius: var(--radius-df);
 }
-.dark .ui-tooltip {
+:is(.dark, [data-theme="dark"]) .ui-tooltip {
   background-color: #ffffff;
   color: #222222;
 }

@@ -4066,9 +4066,10 @@ impl TerminalApp {
         terminal: &Entity<Self>,
         pane_count: usize,
         chart_has_market_data: bool,
-        viewport: gpui::Size<Pixels>,
+        window: &Window,
         cx: &App,
     ) -> (Option<AnyElement>, Option<AnyElement>) {
+        let viewport = window.viewport_size();
         let context_menu = self.chart_menus.context().cloned().map(|menu| {
             if let ChartContextKind::PriceAxis { pane, left } = menu.kind {
                 let state = self
@@ -4090,7 +4091,7 @@ impl TerminalApp {
                 terminal,
                 &menu,
                 ChartContextMenuState { pane_count, flags },
-                viewport,
+                window,
                 &self.theme,
             )
         });

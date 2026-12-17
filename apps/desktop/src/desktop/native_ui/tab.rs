@@ -320,7 +320,7 @@ impl Tab {
     }
 
     /// Renders a segment of a [`TabList::segmented`] control: the selected segment is
-    /// `--surface-control` with `--text-primary`, the others `--text-dim`, turning
+    /// `--active-bg` with `--text-primary`, the others `--text-dim`, turning
     /// `--text-primary` on hover.
     pub(crate) const fn segment(mut self) -> Self {
         self.surface = TabSurface::Segment;
@@ -484,7 +484,7 @@ fn render_segment_tab(tab: BaseButton, theme: &AerisTheme, selected: bool) -> Ba
         } else {
             colors.text_dim
         }))
-        .when(selected, |tab| tab.bg(gpui_color(colors.surface_control)))
+        .when(selected, |tab| tab.bg(gpui_color(colors.active_bg)))
         .hover(move |tab| tab.text_color(gpui_color(colors.text_primary)))
         .focus_visible(move |tab| tab.border_color(gpui_color(colors.ring_primary)))
 }
@@ -769,7 +769,7 @@ mod tests {
     #[test]
     fn shared_tabs_use_the_platform_radius_tokens() {
         assert_eq!(tab_radius(), px(9999.0));
-        assert_eq!(sidebar_tab_radius(), px(3.0));
+        assert_eq!(sidebar_tab_radius(), px(4.0));
     }
 
     #[test]

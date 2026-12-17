@@ -189,7 +189,7 @@ mod tests {
         let palette = PlatformPalette::for_platform(&theme);
         let defaults = palette.defaults();
         assert_eq!(defaults.background, css(theme.colors.surface_primary));
-        assert_eq!(defaults.background, "#000000");
+        assert_eq!(defaults.background, "#141414");
         assert_eq!(defaults.bullish.to_ascii_lowercase(), "#089981");
         assert_eq!(defaults.bearish.to_ascii_lowercase(), "#f7525f");
         assert_eq!(defaults.axis_border, defaults.grid);

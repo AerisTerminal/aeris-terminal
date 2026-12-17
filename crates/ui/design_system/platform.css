@@ -33,22 +33,24 @@
 
 /* ======================================================================
    AERIS DESIGN SYSTEM — TOKENIZED PALETTE
-   Light is the base theme (:root). Dark applies inside .dark.
+   Light is the base theme (:root). Dark applies inside .dark or [data-theme="dark"].
    Any token omitted from .dark keeps its light value in both themes.
    ====================================================================== */
 
 :root {
   /* Surfaces */
   --surface-primary: #ffffff;
-  --surface-secondary: #eeeeee;
-  --surface-control: #f5f6f7;
+  --surface-secondary: #f5f5f5;
+  --bg-page-body: #f5f5f5;
+  --overlay: transparent;
+  --page-background: var(--bg-page-body);
 
   /* Borders */
   --border-width: 1px;
   --border-primary: #c3c3c3;
   --border-primary-hover: #9b9b9b;
   --border-secondary: #c3c3c3;
-  --border-secondary-hover: #8a8a8a;
+  --border-secondary-hover: #a3a3a3;
 
   /* Text */
   --text-primary: #222222;
@@ -64,8 +66,8 @@
   /* Interaction fills */
   --hover-bg: #f2f2f2;
   --active-bg: #ebebeb;
-  --hover-bg-secondary: #dcdcdc;
-  --active-bg-secondary: #d0d0d0;
+  --hover-bg-secondary: #e8e8e8;
+  --active-bg-secondary: #dedede;
   --disabled-bg: #f0f0f0;
 
   /* Primary and focus */
@@ -83,15 +85,15 @@
   --danger-disabled: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
   --danger-disabled-foreground: color-mix(in srgb, var(--danger) 65%, var(--surface-primary));
   --danger-ring: color-mix(in srgb, var(--danger) 25%, var(--surface-primary));
-  --danger-foreground: #ffffff;
+  --danger-foreground: var(--text-inverse);
   --warning: #ff6900;
   --warning-hover: #e05c00;
-  --warning-foreground: #ffffff;
+  --warning-foreground: var(--text-inverse);
   --warning-subtle: color-mix(in srgb, var(--warning) 12%, var(--surface-primary));
 
   /* Inverse button */
   --button-inverse-bg: #0b110d;
-  --button-inverse-text: #ffffff;
+  --button-inverse-text: var(--text-inverse);
   --button-inverse-hover: #252d2b;
 
   /* Tones */
@@ -127,23 +129,28 @@
   /* Radius */
   --radius-xs: 1px;
   --radius-sm: 2px;
-  --radius-df: 3px;
+  --radius-df: 4px;
   --radius-lg: 4px;
   --radius-xl: 6px;
   --radius-full: 9999px;
 }
 
-.dark {
+.dark,
+[data-theme="dark"] {
+  color-scheme: dark;
+  --overlay: #00000099;
+
   /* Surfaces */
-  --surface-primary: #000000;
-  --surface-secondary: #1c1c1c;
-  --surface-control: #191917;
+  --surface-primary: #141414;
+  --surface-secondary: #2e2e2e;
+  --bg-page-body: #0b0b0b;
+  --page-background: var(--bg-page-body);
 
   /* Borders */
   --border-primary: #333333;
   --border-primary-hover: #444444;
   --border-secondary: #555555;
-  --border-secondary-hover: #888888;
+  --border-secondary-hover: #666666;
 
   /* Text */
   --text-primary: #eeeeee;
@@ -155,8 +162,8 @@
   /* Interaction fills */
   --hover-bg: #272727;
   --active-bg: #2e2e2e;
-  --hover-bg-secondary: #262626;
-  --active-bg-secondary: #303030;
+  --hover-bg-secondary: #3b3b3b;
+  --active-bg-secondary: #444444;
   --disabled-bg: #1e1e1e;
 
   /* Primary and focus */
@@ -195,7 +202,7 @@
 /* Base rules */
 *, ::before, ::after { box-sizing: border-box; }
 body {
-  background: var(--surface-primary);
+  background: var(--page-background);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-weight: 400;
@@ -228,12 +235,12 @@ html { scrollbar-width: thin; scrollbar-color: var(--text-secondary) var(--surfa
 
 /* Tooltips: inverse of the active theme's primary surface and primary text, no border, --radius-df. */
 .ui-tooltip {
-  background-color: #000000;
+  background-color: #141414;
   color: #eeeeee;
   border: 0;
   border-radius: var(--radius-df);
 }
-.dark .ui-tooltip {
+:is(.dark, [data-theme="dark"]) .ui-tooltip {
   background-color: #ffffff;
   color: #222222;
 }

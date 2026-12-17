@@ -119,7 +119,10 @@ pub(super) enum ChartContextAction {
 
 impl ChartContextAction {
     pub(super) const fn is_destructive(self) -> bool {
-        matches!(self, Self::ClearDrawings | Self::ClearIndicators)
+        matches!(
+            self,
+            Self::ClearDrawings | Self::ClearIndicators | Self::Close
+        )
     }
 }
 

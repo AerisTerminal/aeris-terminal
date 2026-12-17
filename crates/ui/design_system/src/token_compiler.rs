@@ -78,7 +78,12 @@ fn parse_blocks(css: &str, selector: &str) -> Result<Declarations, String> {
             return Err(format!("{selector} block is missing an opening brace"));
         };
         let open = after_selector + open_relative;
-        if !css[after_selector..open].trim().is_empty() {
+        let suffix = css[after_selector..open].trim();
+        let dark_alias = selector == ".dark"
+            && suffix
+                .strip_prefix(',')
+                .is_some_and(|alias| alias.trim() == r#"[data-theme="dark"]"#);
+        if !suffix.is_empty() && !dark_alias {
             cursor = after_selector;
             continue;
         }

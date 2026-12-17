@@ -12,15 +12,20 @@ pub(super) fn scaled_overlay_height(rows: f32, scale: MenuScale) -> f32 {
     2.0 * (scale.len(MENU_PANEL_INSET) + 1.0) + scale.len(CHART_CONTEXT_MENU_ROW_HEIGHT) * rows
 }
 
-#[cfg(test)]
-pub(super) fn dense_overlay_height(rows: f32) -> f32 {
-    scaled_dense_overlay_height(rows, MenuScale::BASE)
-}
+const ACTION_HEIGHT: f32 = 24.0;
+const ACTION_GAP: f32 = 2.0;
+const ACTION_STEP: f32 = ACTION_HEIGHT + ACTION_GAP;
+const CAPTURE_OFFSET: f32 = ACTION_STEP * 2.0;
+const PANEL_CHROME: f32 = 2.0 * (MENU_PANEL_INSET + 1.0);
+pub(super) const CAPTURE_HEIGHT: f32 = PANEL_CHROME + ACTION_STEP + ACTION_HEIGHT;
 
-pub(super) fn scaled_dense_overlay_height(rows: f32, scale: MenuScale) -> f32 {
-    // The `MenuPanel` inset plus a 1px border allowance on each side, around dense rows.
-    2.0 * (scale.len(MENU_PANEL_INSET) + 1.0)
-        + scale.len(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * rows
+pub(super) fn chart_action_height(split: bool, extra_rows: u8) -> f32 {
+    let split_height = if split { 32.0 } else { 0.0 };
+    let divider = if extra_rows > 0 { 6.0 } else { 0.0 };
+    PANEL_CHROME + 4.0 * ACTION_STEP - ACTION_GAP
+        + split_height
+        + divider
+        + f32::from(extra_rows) * ACTION_STEP
 }
 
 /// Top of a panel's first row below its origin: the 1px border allowance and the scaled inset.
@@ -31,35 +36,24 @@ fn first_row_offset(scale: MenuScale) -> Pixels {
 pub(super) fn clamp_chart_context_menu_origin(
     origin: gpui::Point<Pixels>,
     viewport: gpui::Size<Pixels>,
+    extent: gpui::Size<Pixels>,
 ) -> gpui::Point<Pixels> {
-    let scale = MenuScale::BASE;
-    let width = scale.px(CHART_CONTEXT_MENU_WIDTH);
-    let height = px(scaled_dense_overlay_height(CHART_CONTEXT_MENU_ROWS, scale));
-    let margin = px(OVERLAY_EDGE_MARGIN);
-    let max_x = (viewport.width - width - margin).max(margin);
-    let max_y = (viewport.height - height - margin).max(margin);
-    point(
-        origin.x.max(margin).min(max_x),
-        origin.y.max(margin).min(max_y),
-    )
+    clamp_panel_origin_within(origin, viewport, extent, px(OVERLAY_EDGE_MARGIN))
 }
-
-const CHART_CONTEXT_MENU_ROWS: f32 = 10.0;
-/// The "Capture chart" row: the third row.
-const CAPTURE_CHART_ROW: f32 = 2.0;
 
 /// The capture chart submenu opens beside its row, to the right when it fits and otherwise
 /// to the left, and stays inside the window.
 pub(super) fn clamp_chart_capture_flyout_origin(
     root: gpui::Point<Pixels>,
+    root_width: Pixels,
     viewport: gpui::Size<Pixels>,
 ) -> gpui::Point<Pixels> {
     let scale = MenuScale::BASE;
     let width = scale.px(CHART_CAPTURE_FLYOUT_WIDTH);
-    let height = px(scaled_dense_overlay_height(2.0, scale));
+    let height = px(CAPTURE_HEIGHT);
     let margin = px(OVERLAY_EDGE_MARGIN);
-    let gap = px(PRICE_AXIS_FLYOUT_GAP);
-    let right_x = root.x + scale.px(CHART_CONTEXT_MENU_WIDTH) + gap;
+    let gap = px(CHART_CAPTURE_FLYOUT_GAP);
+    let right_x = root.x + root_width + gap;
     let left_x = root.x - width - gap;
     let max_x = (viewport.width - width - margin).max(margin);
     let x = if right_x <= max_x || left_x < margin {
@@ -67,7 +61,7 @@ pub(super) fn clamp_chart_capture_flyout_origin(
     } else {
         left_x
     };
-    let row_y = root.y + scale.px(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT) * CAPTURE_CHART_ROW;
+    let row_y = root.y + px(CAPTURE_OFFSET);
     point(
         x.max(margin),
         row_y
@@ -154,91 +148,179 @@ fn chart_menu_scrim(
     })
 }
 
+struct ChartActions {
+    main: [ChartContextMenuItem; 4],
+    split: Option<[ChartContextMenuItem; 2]>,
+    extra: Vec<ChartContextMenuItem>,
+}
+
+impl ChartActions {
+    fn new(state: ChartContextMenuState) -> Self {
+        let [
+            copy,
+            reset,
+            capture,
+            settings,
+            horizontal,
+            vertical,
+            hidden,
+            drawings,
+            indicators,
+            close,
+        ] = chart_context_menu_items(state);
+        Self {
+            main: [copy, reset, capture, settings],
+            split: horizontal.enabled.then_some([horizontal, vertical]),
+            extra: [hidden, drawings, indicators, close]
+                .into_iter()
+                .filter(|item| item.enabled)
+                .collect(),
+        }
+    }
+
+    fn extent(&self, menu: &ChartContextMenu, window: &Window) -> gpui::Size<Pixels> {
+        let measure = |label: &str, size, numeric| {
+            let mut font = gpui::font(aeris_design_system::platform_font_family());
+            if numeric {
+                font = gpui::font(aeris_design_system::platform_numeric_font_family());
+                font.weight = platform_font_weight(TypographyRole::Emphasis);
+                font.features = native_ui::platform_tabular_numerals();
+            }
+            let run = gpui::TextRun {
+                len: label.len(),
+                font,
+                ..Default::default()
+            };
+            f32::from(
+                window
+                    .text_system()
+                    .layout_line(label, px(size), &[run], None)
+                    .width,
+            )
+            .ceil()
+        };
+        let mut width = CHART_ACTION_MENU_MIN_WIDTH;
+        for item in self.main.iter().chain(&self.extra) {
+            let trailing = match item.action {
+                ChartContextAction::CopyPrice => menu
+                    .copy_price
+                    .as_ref()
+                    .map_or(0.0, |price| measure(price, 12.0, true) + 14.0),
+                ChartContextAction::CaptureMenu => 20.0,
+                _ => 0.0,
+            };
+            // Two 6px insets, a 14px icon and a 6px gap.
+            width = width.max(PANEL_CHROME + 32.0 + measure(item.label, 12.0, false) + trailing);
+        }
+        if let Some(split) = self.split {
+            for item in split {
+                width =
+                    width.max(PANEL_CHROME + 4.0 + 2.0 * (26.0 + measure(item.label, 11.0, false)));
+            }
+        }
+        let height = chart_action_height(
+            self.split.is_some(),
+            u8::try_from(self.extra.len()).unwrap_or(4),
+        );
+        let viewport = window.viewport_size();
+        let fit = |value: f32, limit: Pixels| {
+            px(value.min((f32::from(limit) - 2.0 * OVERLAY_EDGE_MARGIN).max(0.0)))
+        };
+        size(fit(width, viewport.width), fit(height, viewport.height))
+    }
+
+    fn content(
+        self,
+        terminal: &Entity<TerminalApp>,
+        menu: &ChartContextMenu,
+        theme: &AerisTheme,
+    ) -> Div {
+        let row =
+            |item| chart_context_menu_item(terminal, item, theme, menu.clone(), MenuScale::BASE);
+        let mut body = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(ACTION_GAP))
+            .children(self.main.map(row));
+        if let Some(split) = self.split {
+            body = body.child(
+                div()
+                    .flex()
+                    .gap(px(4.0))
+                    .pt(px(2.0))
+                    .children(split.map(|item| div().flex_1().min_w_0().child(row(item)))),
+            );
+        }
+        if !self.extra.is_empty() {
+            body = body
+                .child(
+                    div()
+                        .h(px(4.0))
+                        .mx(px(-MENU_PANEL_INSET))
+                        .border_b(platform_border_width(theme))
+                        .border_color(gpui_color(theme.colors.border_primary)),
+                )
+                .children(self.extra.into_iter().map(row));
+        }
+        body
+    }
+}
+
 pub(super) fn chart_context_menu_layer(
     terminal: &Entity<TerminalApp>,
     menu: &ChartContextMenu,
     state: ChartContextMenuState,
-    viewport: gpui::Size<Pixels>,
+    window: &Window,
     theme: &AerisTheme,
 ) -> AnyElement {
-    let scale = MenuScale::BASE;
-    let origin = clamp_chart_context_menu_origin(menu.position, viewport);
-    let popup_bounds = Bounds::new(
-        origin,
-        size(
-            scale.px(CHART_CONTEXT_MENU_WIDTH),
-            px(scaled_dense_overlay_height(CHART_CONTEXT_MENU_ROWS, scale)),
-        ),
-    );
-    let animation_origin = PopupAnimationOrigin::from_trigger(menu.position, popup_bounds);
+    let viewport = window.viewport_size();
+    let actions = ChartActions::new(state);
+    let extent = actions.extent(menu, window);
+    let origin = clamp_chart_context_menu_origin(menu.position, viewport, extent);
+    let bounds = Bounds::new(origin, extent);
+    let panel = MenuPanel::new("chart_context_menu", MenuPlacement::At(origin), theme)
+        .width(extent.width)
+        .max_height(extent.height)
+        .animate_from(PopupAnimationOrigin::from_trigger(menu.position, bounds))
+        .child(actions.content(terminal, menu, theme));
     let mut layer = chart_menu_scrim(
         "chart_context_menu_scrim",
         terminal,
         TerminalApp::close_chart_context_menu,
     )
-    .child(
-        chart_context_menu_panel(terminal, menu, state, origin, scale, theme)
-            .animate_from(animation_origin),
-    );
+    .child(panel);
     if menu.capture_flyout_open {
-        let flyout_origin = clamp_chart_capture_flyout_origin(origin, viewport);
+        let flyout_origin = clamp_chart_capture_flyout_origin(origin, extent.width, viewport);
         let flyout_bounds = Bounds::new(
             flyout_origin,
-            size(
-                scale.px(CHART_CAPTURE_FLYOUT_WIDTH),
-                px(scaled_dense_overlay_height(2.0, scale)),
-            ),
+            size(px(CHART_CAPTURE_FLYOUT_WIDTH), px(CAPTURE_HEIGHT)),
         );
-        let row_height = scale.px(CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT);
         let parent_y =
-            origin.y + first_row_offset(scale) + row_height * CAPTURE_CHART_ROW + row_height / 2.0;
+            origin.y + first_row_offset(MenuScale::BASE) + px(CAPTURE_OFFSET + ACTION_HEIGHT / 2.0);
         let parent_x = if flyout_origin.x < origin.x {
             origin.x
         } else {
-            origin.x + scale.px(CHART_CONTEXT_MENU_WIDTH)
+            origin.x + extent.width
         };
         let flyout = MenuPanel::new(
             "capture_chart_menu",
             MenuPlacement::At(flyout_origin),
             theme,
         )
-        .scale(scale)
-        .width(scale.px(CHART_CAPTURE_FLYOUT_WIDTH))
+        .width(flyout_bounds.size.width)
         .animate_from(PopupAnimationOrigin::from_trigger(
             point(parent_x, parent_y),
             flyout_bounds,
         ))
-        .children(
-            chart_capture_menu_items(state)
-                .into_iter()
-                .map(|item| chart_context_menu_item(terminal, item, theme, menu.clone(), scale)),
-        );
+        .child(div().flex().flex_col().gap(px(ACTION_GAP)).children(
+            chart_capture_menu_items(state).map(|item| {
+                chart_context_menu_item(terminal, item, theme, menu.clone(), MenuScale::BASE)
+            }),
+        ));
         layer = layer.child(flyout);
     }
     layer.into_any_element()
-}
-
-pub(super) fn chart_context_menu_panel(
-    terminal: &Entity<TerminalApp>,
-    menu: &ChartContextMenu,
-    state: ChartContextMenuState,
-    origin: gpui::Point<Pixels>,
-    scale: MenuScale,
-    theme: &AerisTheme,
-) -> MenuPanel {
-    let mut panel = MenuPanel::new("chart_context_menu", MenuPlacement::At(origin), theme)
-        .scale(scale)
-        .width(scale.px(CHART_CONTEXT_MENU_WIDTH));
-    for item in chart_context_menu_items(state) {
-        panel = panel.child(chart_context_menu_item(
-            terminal,
-            item,
-            theme,
-            menu.clone(),
-            scale,
-        ));
-    }
-    panel
 }
 
 fn split_menu_item(direction: ChartSplitDirection, enabled: bool) -> ChartContextMenuItem {
@@ -246,12 +328,12 @@ fn split_menu_item(direction: ChartSplitDirection, enabled: bool) -> ChartContex
         ChartSplitDirection::Horizontal => (
             "chart_context_split_horizontal",
             HugeIcon::SplitSideBySide,
-            tr!(chart_menu::SPLIT_SIDE_BY_SIDE),
+            tr!(chart_menu::SIDE_BY_SIDE),
         ),
         ChartSplitDirection::Vertical => (
             "chart_context_split_vertical",
             HugeIcon::SplitStacked,
-            tr!(chart_menu::SPLIT_TOP_AND_BOTTOM),
+            tr!(chart_menu::STACKED),
         ),
     };
     ChartContextMenuItem {
@@ -267,18 +349,18 @@ pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartCo
     let split = state.enabled(ChartContextMenuState::SPLIT);
     [
         ChartContextMenuItem {
-            id: "chart_context_reset_view",
-            icon: HugeIcon::RefreshV2,
-            label: tr!(chart_menu::RESET_VIEW),
-            enabled: state.enabled(ChartContextMenuState::READY),
-            action: ChartContextAction::Reset,
-        },
-        ChartContextMenuItem {
             id: "chart_context_copy_price",
             icon: HugeIcon::Copy,
             label: tr!(chart_menu::COPY_PRICE),
             enabled: state.enabled(ChartContextMenuState::COPY_PRICE),
             action: ChartContextAction::CopyPrice,
+        },
+        ChartContextMenuItem {
+            id: "chart_context_reset_view",
+            icon: HugeIcon::RefreshV2,
+            label: tr!(chart_menu::RESET_VIEW),
+            enabled: state.enabled(ChartContextMenuState::READY),
+            action: ChartContextAction::Reset,
         },
         ChartContextMenuItem {
             id: "chart_context_capture",
@@ -288,12 +370,14 @@ pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartCo
             action: ChartContextAction::CaptureMenu,
         },
         ChartContextMenuItem {
-            id: "chart_context_remove_drawings",
-            icon: HugeIcon::Trash,
-            label: tr!(chart_menu::REMOVE_DRAWINGS),
-            enabled: state.enabled(ChartContextMenuState::DRAWINGS),
-            action: ChartContextAction::ClearDrawings,
+            id: "chart_context_settings",
+            icon: HugeIcon::Settings,
+            label: tr!(chart_menu::SETTINGS),
+            enabled: true,
+            action: ChartContextAction::Settings,
         },
+        split_menu_item(ChartSplitDirection::Horizontal, split),
+        split_menu_item(ChartSplitDirection::Vertical, split),
         ChartContextMenuItem {
             id: "chart_context_show_hidden_drawings",
             icon: HugeIcon::View,
@@ -302,27 +386,25 @@ pub(super) fn chart_context_menu_items(state: ChartContextMenuState) -> [ChartCo
             action: ChartContextAction::ShowHiddenDrawings,
         },
         ChartContextMenuItem {
+            id: "chart_context_remove_drawings",
+            icon: HugeIcon::Trash,
+            label: tr!(chart_menu::REMOVE_DRAWINGS),
+            enabled: state.enabled(ChartContextMenuState::DRAWINGS),
+            action: ChartContextAction::ClearDrawings,
+        },
+        ChartContextMenuItem {
             id: "chart_context_remove_indicators",
             icon: HugeIcon::Trash,
             label: tr!(chart_menu::REMOVE_INDICATORS),
             enabled: state.enabled(ChartContextMenuState::INDICATORS),
             action: ChartContextAction::ClearIndicators,
         },
-        split_menu_item(ChartSplitDirection::Horizontal, split),
-        split_menu_item(ChartSplitDirection::Vertical, split),
         ChartContextMenuItem {
             id: "chart_context_close_pane",
             icon: HugeIcon::CloseBold,
             label: tr!(chart_menu::CLOSE_CHART),
             enabled: state.pane_count > 1,
             action: ChartContextAction::Close,
-        },
-        ChartContextMenuItem {
-            id: "chart_context_settings",
-            icon: HugeIcon::Settings,
-            label: tr!(chart_menu::SETTINGS),
-            enabled: true,
-            action: ChartContextAction::Settings,
         },
     ]
 }
@@ -369,7 +451,23 @@ fn copy_success_icon(
         )
 }
 
-pub(super) fn chart_context_menu_item(
+fn chart_action_row(
+    item: ChartContextMenuItem,
+    row_label: &'static str,
+    theme: &AerisTheme,
+) -> MenuRow {
+    if let ChartContextAction::Split(direction) = item.action {
+        let description = match direction {
+            ChartSplitDirection::Horizontal => tr!(chart_menu::SPLIT_SIDE_BY_SIDE),
+            ChartSplitDirection::Vertical => tr!(chart_menu::SPLIT_TOP_AND_BOTTOM),
+        };
+        MenuRow::chart_split(item.id, row_label, description, theme)
+    } else {
+        MenuRow::chart_action(item.id, row_label, theme)
+    }
+}
+
+fn chart_context_menu_item(
     terminal: &Entity<TerminalApp>,
     item: ChartContextMenuItem,
     theme: &AerisTheme,
@@ -387,7 +485,7 @@ pub(super) fn chart_context_menu_item(
     let enabled = item.enabled;
     let row_label = copy_feedback_generation.map_or(item.label, |_| tr!(chart_menu::COPIED));
     let opens_capture_menu = action == ChartContextAction::CaptureMenu;
-    let row = MenuRow::dense(item.id, row_label, theme).scale(scale);
+    let row = chart_action_row(item, row_label, theme);
     let row = if let Some(generation) = copy_feedback_generation {
         row.leading(copy_success_icon(generation, icon_size, theme))
     } else {
@@ -400,7 +498,7 @@ pub(super) fn chart_context_menu_item(
     if action == ChartContextAction::CopyPrice
         && let Some(price) = menu.copy_price.clone()
     {
-        row = row.trailing(copy_price_chip(price, enabled, scale, theme));
+        row = row.trailing(copy_price_label(price, enabled, scale, theme));
     }
     if opens_capture_menu {
         let icon_color = gpui_color(MenuRow::leading_icon_color(theme, destructive, enabled));
@@ -423,7 +521,7 @@ pub(super) fn chart_context_menu_item(
             }
         });
     }
-    row.on_click(move |event, window, cx| {
+    let button = row.on_click(move |event, window, cx| {
         if enabled {
             let mut activated_menu = menu.clone();
             if action == ChartContextAction::Settings {
@@ -433,33 +531,30 @@ pub(super) fn chart_context_menu_item(
                 terminal.finish_chart_context_menu(activated_menu, action, window, terminal_cx);
             });
         }
-    })
+    });
+    div()
+        .flex_none()
+        .debug_selector(move || item.id.to_owned())
+        .child(button)
 }
 
-pub(super) fn copy_price_chip(
+fn copy_price_label(
     price: SharedString,
     enabled: bool,
     scale: MenuScale,
     theme: &AerisTheme,
 ) -> impl IntoElement {
     let colors = theme.colors;
-    // Supporting copy in `text-secondary`; disabled text is `text-tertiary`.
     let ink = if enabled {
-        colors.text_secondary
+        colors.text_primary
     } else {
         colors.text_tertiary
     };
     div()
         .flex_none()
-        .h(scale.px(18.0))
-        .px(scale.px(6.0))
-        .flex()
-        .items_center()
-        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-        .border_1()
-        .border_color(gpui_color(colors.border_secondary))
-        .bg(gpui_color(colors.surface_secondary))
+        .ml(scale.px(8.0))
         .map(numeric_text)
+        .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .text_size(scale.rems(0.75))
         .text_color(gpui_color(ink))
         .child(price)

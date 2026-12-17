@@ -627,11 +627,11 @@ mod tests {
             point(px(150.0), px(76.0))
         );
         // A trigger past the body's end (the window snap moved the body) keeps the tail
-        // beside the rounded corner instead of on it: the 3px radius plus the 5px half width.
+        // beside the rounded corner instead of on it: the 4px radius plus the 5px half width.
         let far_left = Bounds::new(point(px(0.0), px(84.0)), size(px(20.0), px(20.0)));
         assert_eq!(
             TooltipPlacement::Top.tail_base(body, far_left),
-            point(px(108.0), px(76.0))
+            point(px(109.0), px(76.0))
         );
         let side = Bounds::new(point(px(240.0), px(53.0)), size(px(20.0), px(20.0)));
         assert_eq!(

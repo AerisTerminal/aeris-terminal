@@ -139,7 +139,7 @@ pub(super) fn market_screener_page(
         .gap(px(PAGE_SECTION_GAP))
         .pt(px(PAGE_PADDING_TOP))
         .px(px(PAGE_PADDING_X))
-        .bg(gpui_color(colors.surface_primary))
+        .bg(gpui_color(colors.page_background))
         .child(page_header(terminal, screener, theme))
         .child(screener_tabs(terminal, screener.tab(), theme))
         .map(|page| match screener.tab() {
@@ -156,6 +156,7 @@ pub(super) fn market_screener_page(
                         .border(px(theme.dimensions.border_width))
                         .border_color(gpui_color(colors.border_primary))
                         .overflow_hidden()
+                        .bg(gpui_color(colors.surface_primary))
                         .child(table_header(terminal, screener.sort(), theme))
                         .child(table_body(terminal, screener, theme)),
                 )

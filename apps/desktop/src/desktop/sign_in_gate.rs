@@ -86,7 +86,7 @@ fn sign_in_surface(theme: &AerisTheme) -> Div {
         .flex()
         .flex_col()
         .size_full()
-        .bg(gpui_color(colors.surface_primary))
+        .bg(gpui_color(colors.page_background))
         .text_color(gpui_color(colors.text_primary))
         .font_family(aeris_design_system::platform_font_family())
         .font_weight(platform_font_weight(TypographyRole::Normal))

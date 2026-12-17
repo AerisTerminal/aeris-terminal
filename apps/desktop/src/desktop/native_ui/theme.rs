@@ -92,7 +92,7 @@ impl PanelEdges {
 /// Rounds the corners of a docked workspace panel that face gaps to `--radius-small`; add it
 /// as the panel's last painted child. GPUI clips children to rectangles only, so a chart
 /// canvas or a filled row would still paint square corners. This ring paints
-/// `surface-backdrop` over each rounded corner outside the radius: the shader draws a
+/// `page-background` over each rounded corner outside the radius: the shader draws a
 /// border's inner corner with the outer radius minus the border width, so a ring one radius
 /// wide sits exactly on the panel's rounded edge, and at a square corner (outer radius 0) it
 /// stays outside the panel. It reaches one radius past the panel, never beyond the gap.
@@ -113,7 +113,7 @@ pub(crate) fn panel_corners(theme: &AerisTheme, edges: PanelEdges) -> Option<Div
             .rounded_br(bottom_right)
             .rounded_bl(bottom_left)
             .border(px(radius))
-            .border_color(gpui_color(theme.colors.surface_secondary))
+            .border_color(gpui_color(theme.colors.page_background))
     })
 }
 

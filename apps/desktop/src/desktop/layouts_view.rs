@@ -649,7 +649,7 @@ impl TerminalApp {
                 .min_h_0()
                 .w_full()
                 .overflow_y_scroll()
-                .bg(gpui_color(colors.surface_primary))
+                .bg(gpui_color(colors.page_background))
                 .child(
                     div()
                         .mx_auto()

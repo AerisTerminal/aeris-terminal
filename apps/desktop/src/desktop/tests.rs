@@ -3915,6 +3915,39 @@ mod timeframe_input {
     }
 
     #[gpui::test]
+    fn chart_actions_align_the_price_capture_and_paired_splits(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, _additions, cx) = tabbed_terminal_harness(cx);
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        let mut menu = pane_context_menu(&terminal, &surface, cx);
+        menu.copy_price = Some("123.45".into());
+        menu.capture_flyout_open = true;
+        update_terminal(&terminal, cx, |terminal, _, cx| {
+            terminal.open_chart_context_menu(menu, cx);
+        });
+        cx.run_until_parked();
+        let price = cx
+            .debug_bounds("chart_context_copy_price")
+            .expect("copy price");
+        let capture = cx.debug_bounds("chart_context_capture").expect("capture");
+        let left = cx
+            .debug_bounds("chart_context_split_horizontal")
+            .expect("side by side");
+        let right = cx
+            .debug_bounds("chart_context_split_vertical")
+            .expect("stacked");
+        let image = cx.debug_bounds("capture_chart_copy").expect("copy image");
+        assert_eq!(price.size.height, px(24.0));
+        assert_eq!(capture.origin.y - price.origin.y, px(52.0));
+        assert_eq!(left.size.height, px(28.0));
+        assert_eq!(left.origin.y, right.origin.y);
+        assert_eq!(right.origin.x - left.right(), px(4.0));
+        assert_eq!(image.size.width, px(122.0));
+        assert!(cx.debug_bounds("chart_context_close_pane").is_none());
+        assert!(cx.debug_bounds("chart_context_remove_drawings").is_none());
+    }
+
+    #[gpui::test]
     fn show_hidden_drawings_is_offered_while_a_drawing_is_hidden_on_its_own(
         cx: &mut TestAppContext,
     ) {
@@ -6207,22 +6240,35 @@ fn chart_controls_follow_retained_data_instead_of_transient_chart_state() {
 #[test]
 fn chart_context_menu_stays_inside_the_window() {
     let viewport = size(px(800.0), px(600.0));
-    let width = px(CHART_CONTEXT_MENU_WIDTH);
-    let overflow = clamp_chart_context_menu_origin(point(px(2000.0), px(2000.0)), viewport);
+    let width = px(super::CHART_ACTION_MENU_MIN_WIDTH);
+    let extent = size(
+        width,
+        px(super::chart_context_menus::chart_action_height(true, 4)),
+    );
+    assert_eq!(extent, size(px(188.0), px(254.0)));
+    assert_eq!(
+        px(super::chart_context_menus::chart_action_height(false, 0)),
+        px(112.0)
+    );
+    let overflow = clamp_chart_context_menu_origin(point(px(2000.0), px(2000.0)), viewport, extent);
     assert!(overflow.x + width <= px(800.0) - px(OVERLAY_EDGE_MARGIN));
     assert_eq!(
         overflow.y,
-        px(600.0 - OVERLAY_EDGE_MARGIN - super::chart_context_menus::dense_overlay_height(10.0)),
-        "the menu is exactly its ten dense rows, with no dividers between them"
+        px(600.0 - OVERLAY_EDGE_MARGIN - 254.0),
+        "the full menu includes paired splits, a separator and four optional actions"
     );
     assert_eq!(
-        clamp_chart_context_menu_origin(point(px(-20.0), px(-20.0)), size(px(800.0), px(600.0))),
+        clamp_chart_context_menu_origin(
+            point(px(-20.0), px(-20.0)),
+            size(px(800.0), px(600.0)),
+            extent
+        ),
         point(px(OVERLAY_EDGE_MARGIN), px(OVERLAY_EDGE_MARGIN))
     );
 
     // Context menus keep their 1x design size on large screens.
     let large = size(px(3840.0), px(2160.0));
-    let overflow = clamp_chart_context_menu_origin(point(px(9000.0), px(9000.0)), large);
+    let overflow = clamp_chart_context_menu_origin(point(px(9000.0), px(9000.0)), large, extent);
     assert_eq!(
         overflow.x,
         px(3840.0) - width - px(OVERLAY_EDGE_MARGIN),
@@ -6234,30 +6280,45 @@ fn chart_context_menu_stays_inside_the_window() {
 fn capture_chart_submenu_opens_beside_its_row_inside_the_window() {
     let viewport = size(px(1200.0), px(800.0));
     let root = point(px(100.0), px(100.0));
-    let right = super::clamp_chart_capture_flyout_origin(root, viewport);
+    let right = super::clamp_chart_capture_flyout_origin(
+        root,
+        px(super::CHART_ACTION_MENU_MIN_WIDTH),
+        viewport,
+    );
     assert_eq!(
         right.x,
-        root.x + px(CHART_CONTEXT_MENU_WIDTH) + px(super::PRICE_AXIS_FLYOUT_GAP)
+        root.x + px(super::CHART_ACTION_MENU_MIN_WIDTH) + px(super::CHART_CAPTURE_FLYOUT_GAP)
     );
     assert_eq!(
         right.y,
-        root.y + px(super::CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT * 2.0),
+        root.y + px(52.0),
         "the menu has no dividers above the capture row"
     );
 
-    let near_right_edge = point(px(1200.0 - CHART_CONTEXT_MENU_WIDTH - 8.0), px(100.0));
-    let left = super::clamp_chart_capture_flyout_origin(near_right_edge, viewport);
+    let near_right_edge = point(
+        px(1200.0 - super::CHART_ACTION_MENU_MIN_WIDTH - 8.0),
+        px(100.0),
+    );
+    let left = super::clamp_chart_capture_flyout_origin(
+        near_right_edge,
+        px(super::CHART_ACTION_MENU_MIN_WIDTH),
+        viewport,
+    );
     assert_eq!(
         left.x,
         near_right_edge.x
             - px(super::CHART_CAPTURE_FLYOUT_WIDTH)
-            - px(super::PRICE_AXIS_FLYOUT_GAP)
+            - px(super::CHART_CAPTURE_FLYOUT_GAP)
     );
 
     let bottom = point(px(100.0), px(790.0));
-    let clamped = super::clamp_chart_capture_flyout_origin(bottom, viewport);
+    let clamped = super::clamp_chart_capture_flyout_origin(
+        bottom,
+        px(super::CHART_ACTION_MENU_MIN_WIDTH),
+        viewport,
+    );
     assert!(
-        clamped.y + px(super::chart_context_menus::dense_overlay_height(2.0))
+        clamped.y + px(super::chart_context_menus::CAPTURE_HEIGHT)
             <= px(800.0 - OVERLAY_EDGE_MARGIN)
     );
 }
@@ -6265,31 +6326,30 @@ fn capture_chart_submenu_opens_beside_its_row_inside_the_window() {
 #[test]
 fn chart_context_remove_actions_use_destructive_color() {
     use super::ChartContextAction as Action;
-    for action in [Action::ClearDrawings, Action::ClearIndicators] {
+    for action in [
+        Action::ClearDrawings,
+        Action::ClearIndicators,
+        Action::Close,
+    ] {
         assert!(action.is_destructive());
     }
-    for action in [
-        Action::CopyPrice,
-        Action::Reset,
-        Action::Close,
-        Action::Settings,
-    ] {
+    for action in [Action::CopyPrice, Action::Reset, Action::Settings] {
         assert!(!action.is_destructive());
     }
     let items = super::chart_context_menu_items(super::ChartContextMenuState {
         pane_count: 1,
         flags: 0,
     });
-    assert_eq!(items[0].icon, super::HugeIcon::RefreshV2);
-    assert_eq!(items[1].icon, super::HugeIcon::Copy);
-    assert_eq!(items[1].label, "Copy price");
-    assert!(!items[1].enabled);
-    assert_eq!(items[1].action, super::ChartContextAction::CopyPrice);
+    assert_eq!(items[1].icon, super::HugeIcon::RefreshV2);
+    assert_eq!(items[0].icon, super::HugeIcon::Copy);
+    assert_eq!(items[0].label, "Copy price");
+    assert!(!items[0].enabled);
+    assert_eq!(items[0].action, super::ChartContextAction::CopyPrice);
     let copy_ready = super::chart_context_menu_items(super::ChartContextMenuState {
         pane_count: 1,
         flags: super::ChartContextMenuState::COPY_PRICE,
     });
-    assert!(copy_ready[1].enabled);
+    assert!(copy_ready[0].enabled);
     assert_eq!(items[2].action, super::ChartContextAction::CaptureMenu);
     assert_eq!(items[2].label, "Capture chart");
     assert!(!items[2].enabled);
@@ -6299,7 +6359,14 @@ fn chart_context_remove_actions_use_destructive_color() {
         .filter(|item| item.action.is_destructive())
         .map(|item| item.icon)
         .collect::<Vec<_>>();
-    assert_eq!(trash, [super::HugeIcon::Trash, super::HugeIcon::Trash]);
+    assert_eq!(
+        trash,
+        [
+            super::HugeIcon::Trash,
+            super::HugeIcon::Trash,
+            super::HugeIcon::CloseBold
+        ]
+    );
 }
 
 fn verify_capture_actions() {

@@ -10,7 +10,9 @@ macro_rules! platform_color_registry {
             // Surfaces
             surface_primary => "surface-primary",
             surface_secondary => "surface-secondary",
-            surface_control => "surface-control",
+            bg_page_body => "bg-page-body",
+            page_background => "page-background",
+            overlay => "overlay",
             // Borders
             border_primary => "border-primary",
             border_primary_hover => "border-primary-hover",

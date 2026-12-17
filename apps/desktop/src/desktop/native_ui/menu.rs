@@ -41,9 +41,8 @@ pub(crate) fn menu_scrim(
         })
 }
 
-// Row geometry is in rems (26px / 32px / 36px at the root rem) so rows also follow an
+// Row geometry is in rems (24px / 28px / 32px / 36px at the root rem) so rows also follow an
 // enclosing `RemScale` panel, not only an explicit `MenuRow::scale`.
-const DENSE_ROW_HEIGHT: Rems = Rems(1.625);
 const COMPACT_ROW_HEIGHT: Rems = Rems(2.0);
 const SEARCH_ROW_HEIGHT: Rems = Rems(2.25);
 /// A divider's full height: its 1px line plus clear space above and below, so the line never
@@ -188,14 +187,16 @@ pub(crate) fn animate_popup_from_origin(
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum RowKind {
-    Dense,
+    ChartAction,
+    ChartSplit,
     Compact,
     SearchResult,
 }
 
 fn row_geometry(kind: RowKind, scale: MenuScale) -> (Rems, Rems) {
     let (height, padding) = match kind {
-        RowKind::Dense => (DENSE_ROW_HEIGHT, Rems(0.375)),
+        RowKind::ChartAction => (Rems(1.5), Rems(0.375)),
+        RowKind::ChartSplit => (Rems(1.75), Rems(0.25)),
         RowKind::Compact => (COMPACT_ROW_HEIGHT, Rems(0.5)),
         RowKind::SearchResult => (SEARCH_ROW_HEIGHT, Rems(0.5)),
     };
@@ -251,6 +252,7 @@ pub(crate) struct MenuRow {
     theme: AerisTheme,
     resting_fill: ThemeColor,
     label: SharedString,
+    accessible_label: Option<SharedString>,
     leading_icon: Option<Icon>,
     leading: Option<AnyElement>,
     description: Option<SharedString>,
@@ -294,12 +296,19 @@ struct MenuRowPresentation {
 }
 
 impl MenuRow {
-    pub(crate) fn dense(
-        id: impl Into<ElementId>,
-        label: impl Into<SharedString>,
+    pub(crate) fn chart_action(id: &'static str, label: &'static str, theme: &AerisTheme) -> Self {
+        Self::new(id, label, theme, RowKind::ChartAction)
+    }
+
+    pub(crate) fn chart_split(
+        id: &'static str,
+        label: &'static str,
+        description: &'static str,
         theme: &AerisTheme,
     ) -> Self {
-        Self::new(id, label, theme, RowKind::Dense)
+        let mut row = Self::new(id, label, theme, RowKind::ChartSplit);
+        row.accessible_label = Some(description.into());
+        row
     }
 
     pub(crate) fn compact(
@@ -330,10 +339,13 @@ impl MenuRow {
             scale: MenuScale::BASE,
             theme: *theme,
             resting_fill: match kind {
-                RowKind::Dense | RowKind::Compact => popover_colors(theme).fill,
+                RowKind::ChartAction | RowKind::ChartSplit | RowKind::Compact => {
+                    popover_colors(theme).fill
+                }
                 RowKind::SearchResult => theme.colors.surface_primary,
             },
             label: label.into(),
+            accessible_label: None,
             leading_icon: None,
             leading: None,
             description: None,
@@ -468,11 +480,15 @@ impl MenuRow {
             (colors.hover_bg, colors.active_bg)
         };
         let highlighted_fill = match self.kind {
-            RowKind::Dense | RowKind::Compact => hover_token,
-            RowKind::SearchResult => active_token,
+            RowKind::Compact => hover_token,
+            RowKind::ChartAction | RowKind::ChartSplit | RowKind::SearchResult => active_token,
         }
         .over(self.resting_fill);
-        let hover_fill = hover_token.over(self.resting_fill);
+        let hover_fill = match self.kind {
+            RowKind::ChartAction if destructive => colors.negative_subtle,
+            RowKind::ChartAction if highlighted => highlighted_fill,
+            _ => hover_token.over(self.resting_fill),
+        };
         let (height, horizontal_padding) = row_geometry(self.kind, self.scale);
         MenuRowPresentation {
             enabled,
@@ -527,7 +543,10 @@ impl MenuRow {
             .when(described, |label| {
                 label.flex_shrink_0().max_w(gpui::relative(0.5))
             })
-            .when(!described, gpui::Styled::flex_1)
+            .when(
+                !described && self.kind != RowKind::ChartSplit,
+                gpui::Styled::flex_1,
+            )
             .min_w_0()
             .truncate()
             .text_color(gpui_color(label_ink))
@@ -552,10 +571,10 @@ impl MenuRow {
                     icon.group_hover_color(MENU_ROW_GROUP, gpui_color(hover_ink))
                 })
         });
-        let row_gap = if self.kind == RowKind::Dense {
-            scale.rems(0.375)
-        } else {
-            scale.rems(0.5)
+        let row_gap = match self.kind {
+            RowKind::ChartSplit => scale.rems(0.25),
+            RowKind::ChartAction => scale.rems(0.375),
+            RowKind::Compact | RowKind::SearchResult => scale.rems(0.5),
         };
         // The visible pill: inset inside the row so neighbouring fills and dividers never touch.
         div()
@@ -563,6 +582,10 @@ impl MenuRow {
             .flex()
             .items_center()
             .gap(row_gap)
+            .when(self.kind == RowKind::ChartSplit, |fill| {
+                fill.justify_center()
+                    .bg(gpui_color(colors.surface_secondary))
+            })
             .px(presentation.horizontal_padding)
             .rounded(radius)
             .when(highlighted, |fill| {
@@ -600,15 +623,16 @@ impl RenderOnce for MenuRow {
         let hover = self.hover;
         let scale = self.scale;
         let label_ink = presentation.label_ink;
-        let row_text_size = if self.kind == RowKind::Dense {
-            scale.rems(0.75)
-        } else {
-            scale.rems(0.875)
+        let chart_row = matches!(self.kind, RowKind::ChartAction | RowKind::ChartSplit);
+        let row_text_size = match self.kind {
+            RowKind::ChartSplit => scale.rems(0.6875),
+            RowKind::ChartAction => scale.rems(0.75),
+            RowKind::Compact | RowKind::SearchResult => scale.rems(0.875),
         };
         BaseButton::new(self.id)
             .group(MENU_ROW_GROUP)
             .disabled(!presentation.enabled)
-            .accessibility_label(self.label)
+            .accessibility_label(self.accessible_label.unwrap_or(self.label))
             .when_some(self.behavior.checked, |row, checked| {
                 row.aria_toggled(if checked {
                     Toggled::True
@@ -623,7 +647,7 @@ impl RenderOnce for MenuRow {
             .w_full()
             .h(presentation.height)
             .flex_none()
-            .py(scale.rems(ROW_FILL_INSET.0))
+            .when(!chart_row, |row| row.py(scale.rems(ROW_FILL_INSET.0)))
             .rounded(radius)
             .font_family(platform_font_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
@@ -815,7 +839,7 @@ impl RenderOnce for MenuPanel {
                 body.flex_1().min_h_0().overflow_y_scroll()
             })
             .when_some(self.scroll, |body, scroll| body.track_scroll(&scroll));
-        // Dropdown and context menus take the default 3px radius, like every control.
+        // Dropdown and context menus take the default 4px radius, like every control.
         let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
         let frame = div().id(self.id.clone()).occlude().flex().flex_col();
         let panel = popover_surface(frame, &self.theme, radius)

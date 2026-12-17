@@ -554,7 +554,7 @@ const SIDE_PANEL_MINIMUM_WIDTH: f32 = 360.0;
 const SIDE_PANEL_MAXIMUM_WIDTH: f32 = 480.0;
 const SIDE_PANEL_RESIZE_HANDLE_WIDTH: f32 = 8.0;
 /// Space between adjacent workspace panels: the title bar, chart header, chart panes, docked
-/// side panels, panel rail, drawing toolbar and bottom panel. `surface-backdrop` shows through it.
+/// side panels, panel rail, drawing toolbar and bottom panel. `page-background` shows through it.
 const PANEL_GAP: f32 = 4.0;
 /// Chart area always left above a bottom-docked panel while resizing.
 const BOTTOM_PANEL_MINIMUM_CHART_HEIGHT: f32 = 160.0;
@@ -563,14 +563,15 @@ const MAXIMUM_OPEN_WORKSPACES: usize = 8;
 /// Hard ceiling that keeps pane-owned charts, market demand, persistence and
 /// worker queues bounded. Plan limits come from `account::plan_policy`.
 const CHART_PANE_CAPACITY: usize = 64;
-/// Compact chart context menu width and dense row height.
+/// Width shared by the price-axis and price-alert menus.
 const CHART_CONTEXT_MENU_WIDTH: f32 = 204.0;
-const CHART_CONTEXT_MENU_DENSE_ROW_HEIGHT: f32 = 26.0;
+const CHART_ACTION_MENU_MIN_WIDTH: f32 = 188.0;
 const CHART_CONTEXT_MENU_ROW_HEIGHT: f32 = 32.0;
 const CHART_CONTEXT_MENU_SEPARATOR_HEIGHT: f32 = MENU_SEPARATOR_HEIGHT;
 const PRICE_AXIS_FLYOUT_WIDTH: f32 = 296.0;
 const PRICE_AXIS_FLYOUT_GAP: f32 = 4.0;
-const CHART_CAPTURE_FLYOUT_WIDTH: f32 = 152.0;
+const CHART_CAPTURE_FLYOUT_WIDTH: f32 = 132.0;
+const CHART_CAPTURE_FLYOUT_GAP: f32 = 5.0;
 const PRICE_AXIS_MENU_GAP: f32 = 4.0;
 const OVERLAY_EDGE_MARGIN: f32 = 8.0;
 const TIMEFRAME_MENU_WIDTH: f32 = 168.0;

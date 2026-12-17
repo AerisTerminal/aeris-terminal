@@ -531,7 +531,7 @@ pub enum RadiusToken {
     Xs,
     /// `--radius-sm`: 2px.
     Sm,
-    /// `--radius-df`: 3px, the default button, input, tooltip and menu-row radius.
+    /// `--radius-df`: 4px, the default button, input, tooltip and menu-row radius.
     Df,
     /// `--radius-lg`: 4px.
     Lg,
@@ -611,12 +611,12 @@ mod tests {
     fn assert_light_palette(light: &super::ThemeColors) {
         assert_rgb8_entries(&[
             (light.surface_primary, [255, 255, 255]),
-            (light.surface_secondary, [0xee, 0xee, 0xee]),
-            (light.surface_control, [0xf5, 0xf6, 0xf7]),
+            (light.surface_secondary, [0xf5; 3]),
+            (light.bg_page_body, [0xf5; 3]),
             (light.border_primary, [0xc3, 0xc3, 0xc3]),
             (light.border_primary_hover, [0x9b, 0x9b, 0x9b]),
             (light.border_secondary, [0xc3, 0xc3, 0xc3]),
-            (light.border_secondary_hover, [0x8a, 0x8a, 0x8a]),
+            (light.border_secondary_hover, [0xa3; 3]),
             (light.text_primary, [0x22, 0x22, 0x22]),
             (light.text_secondary, [0x64, 0x64, 0x65]),
             (light.text_tertiary, [0xb8, 0xb8, 0xb8]),
@@ -634,13 +634,13 @@ mod tests {
 
     fn assert_dark_palette(dark: &super::ThemeColors) {
         assert_rgb8_entries(&[
-            (dark.surface_primary, [0, 0, 0]),
-            (dark.surface_secondary, [0x1c, 0x1c, 0x1c]),
-            (dark.surface_control, [0x19, 0x19, 0x17]),
+            (dark.surface_primary, [0x14; 3]),
+            (dark.surface_secondary, [0x2e; 3]),
+            (dark.bg_page_body, [0x0b; 3]),
             (dark.border_primary, [0x33, 0x33, 0x33]),
             (dark.border_primary_hover, [0x44, 0x44, 0x44]),
             (dark.border_secondary, [0x55, 0x55, 0x55]),
-            (dark.border_secondary_hover, [0x88, 0x88, 0x88]),
+            (dark.border_secondary_hover, [0x66; 3]),
             (dark.text_primary, [0xee, 0xee, 0xee]),
             (dark.text_secondary, [0xb5, 0xb5, 0xb5]),
             (dark.text_tertiary, [0x5c, 0x5c, 0x5c]),
@@ -657,6 +657,10 @@ mod tests {
         let dark = AerisTheme::dark().colors;
         assert_light_palette(&light);
         assert_dark_palette(&dark);
+        assert_eq!(light.page_background, light.bg_page_body);
+        assert_eq!(dark.page_background, dark.bg_page_body);
+        assert_eq!(light.overlay, ThemeColor::from_rgba8(0, 0, 0, 0));
+        assert_eq!(dark.overlay, ThemeColor::from_rgba8(0, 0, 0, 0x99));
 
         // The primary, danger, positive and negative fills are one value in both modes.
         assert_eq!(dark.primary, light.primary);
@@ -677,10 +681,10 @@ mod tests {
             (light.active_bg, [0xeb, 0xeb, 0xeb]),
             (dark.hover_bg, [0x27, 0x27, 0x27]),
             (dark.active_bg, [0x2e, 0x2e, 0x2e]),
-            (light.hover_bg_secondary, [0xdc, 0xdc, 0xdc]),
-            (light.active_bg_secondary, [0xd0, 0xd0, 0xd0]),
-            (dark.hover_bg_secondary, [0x26, 0x26, 0x26]),
-            (dark.active_bg_secondary, [0x30, 0x30, 0x30]),
+            (light.hover_bg_secondary, [0xe8; 3]),
+            (light.active_bg_secondary, [0xde; 3]),
+            (dark.hover_bg_secondary, [0x3b; 3]),
+            (dark.active_bg_secondary, [0x44; 3]),
             (light.disabled_bg, [0xf0, 0xf0, 0xf0]),
             (dark.disabled_bg, [0x1e, 0x1e, 0x1e]),
         ]);
@@ -737,8 +741,8 @@ mod tests {
                 assert!((alpha - color.alpha()).abs() < f32::EPSILON);
             }
         }
-        // The cool light control surface keeps its blue cast instead of becoming gray.
-        let (_, saturation, _, _) = AerisTheme::light().colors.surface_control.hsla_components();
+        // A near-neutral sample must retain its blue cast.
+        let (_, saturation, _, _) = ThemeColor::from_rgb8(0xf5, 0xf6, 0xf7).hsla_components();
         assert!(saturation > 0.0);
     }
 
@@ -847,6 +851,7 @@ mod tests {
                 "accent-subtle",
                 "surface",
                 "surface-backdrop",
+                "surface-control",
                 "border",
                 "border-divider",
                 "border-divider-hover",
@@ -896,7 +901,7 @@ mod tests {
         );
         assert_eq!(
             dark.positive_subtle,
-            ThemeColor::from_rgb8(0x02, 0x1f, 0x1a)
+            ThemeColor::from_rgb8(0x12, 0x2f, 0x2a)
         );
         assert_eq!(
             light.negative_subtle,
@@ -904,7 +909,7 @@ mod tests {
         );
         assert_eq!(
             dark.negative_subtle,
-            ThemeColor::from_rgb8(0x31, 0x10, 0x13)
+            ThemeColor::from_rgb8(0x41, 0x20, 0x23)
         );
 
         let light_tokens = AerisTheme::light().color_tokens();
@@ -932,7 +937,7 @@ mod tests {
         let scale = [
             (RadiusToken::Xs, 1, "--radius-xs"),
             (RadiusToken::Sm, 2, "--radius-sm"),
-            (RadiusToken::Df, 3, "--radius-df"),
+            (RadiusToken::Df, 4, "--radius-df"),
             (RadiusToken::Lg, 4, "--radius-lg"),
             (RadiusToken::Xl, 6, "--radius-xl"),
             (RadiusToken::Full, 9999, "--radius-full"),
@@ -970,7 +975,7 @@ mod tests {
         assert_eq!(AerisTheme::default(), initial);
         assert_eq!(
             initial.colors.surface_primary,
-            ThemeColor::from_rgb8(0, 0, 0)
+            ThemeColor::from_rgb8(20, 20, 20)
         );
         assert_eq!(
             token_source(&initial.color_tokens(), "border-secondary"),
@@ -1056,10 +1061,13 @@ mod tests {
             "--radius-large",
             "--radius-2xl",
             "--radius-circle",
-            "data-theme",
+            "--surface-control:",
         ] {
             assert!(!css.contains(retired), "retired token `{retired}` returned");
         }
+        let dark_alias = r#"[data-theme="dark"]"#;
+        assert!(css.contains(&format!(".dark,\n{dark_alias} {{")));
+        assert!(!css.replace(dark_alias, "").contains("data-theme"));
     }
 
     #[test]
