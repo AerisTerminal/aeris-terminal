@@ -273,8 +273,8 @@ pub(super) struct SeriesLifecycle {
     pub(super) state: SeriesState,
     pub(super) epoch: Option<Epoch<ProviderTag>>,
     pub(super) stale_inputs: u64,
-    /// Local-only stopwatch for recovery of this demanded Rithmic series.
-    pub(super) rithmic_recovery_started: Option<Instant>,
+    /// First interruption of this series until its provider-specific handoff succeeds.
+    pub(super) recovery_started: Option<Instant>,
     /// Stall recoveries since the last provider candle; the watchdog waits
     /// longer after each. A trade-built series counts its own on the trade model.
     pub(super) quiet_stall_recoveries: u32,
@@ -394,20 +394,39 @@ impl SeriesLifecycle {
             last_progress: self.clock.monotonic(),
             observed_live: false,
         };
-        self.rithmic_recovery_started = None;
+        self.recovery_started = None;
         Ok(())
     }
 
-    pub(super) fn start_rithmic_recovery(&mut self) {
-        if self.series.provider_id == "rithmic"
-            && self.history_ready()
-            && self
-                .trade_model()
-                .is_some_and(|model| !model.is_live_only())
+    pub(super) fn start_feed_recovery(&mut self) {
+        if self.history_ready()
+            && (self.series.provider_id == "binance"
+                || (self.series.provider_id == "rithmic"
+                    && self
+                        .trade_model()
+                        .is_some_and(|model| !model.is_live_only())))
         {
-            self.rithmic_recovery_started
+            self.recovery_started
                 .get_or_insert_with(|| self.clock.monotonic());
         }
+    }
+
+    pub(super) fn finish_feed_recovery(&mut self) {
+        let Some(started) = self.recovery_started.take() else {
+            return;
+        };
+        let elapsed = self.clock.monotonic().saturating_duration_since(started);
+        if self.series.provider_id == "rithmic" {
+            aeris_observability::report_local_rithmic_recovery(elapsed);
+        }
+        aeris_observability::report_incident(
+            aeris_observability::DiagnosticIncidentKind::FeedRecovered {
+                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            },
+            &self.series.provider_id,
+            self.generation.0.get(),
+            "",
+        );
     }
 
     pub(super) fn recover_trade(&mut self, reason: RecoveryReason) {
@@ -416,7 +435,7 @@ impl SeriesLifecycle {
         } else {
             reason
         };
-        self.start_rithmic_recovery();
+        self.start_feed_recovery();
         let Some(trade) = self.trade_model_mut() else {
             return;
         };
@@ -432,7 +451,7 @@ impl SeriesLifecycle {
     }
 
     pub(super) fn reset_trade(&mut self, generation: ProviderGeneration) {
-        self.start_rithmic_recovery();
+        self.start_feed_recovery();
         if let Some(trade) = self.trade_model_mut() {
             trade.reset(generation);
             self.generation = generation;
@@ -539,7 +558,7 @@ impl SeriesLifecycle {
             state: SeriesState::Requested { provider: None },
             epoch: None,
             stale_inputs: 0,
-            rithmic_recovery_started: None,
+            recovery_started: None,
             quiet_stall_recoveries: 0,
         }
     }
@@ -724,6 +743,7 @@ impl SeriesLifecycle {
     }
 
     fn request_recovery(&mut self, reason: RecoveryReason, out: &mut EffectBuf) {
+        self.start_feed_recovery();
         self.state = SeriesState::Recovering {
             reason,
             ticket: None,
@@ -786,6 +806,7 @@ impl SeriesLifecycle {
                 }
             }
             SeriesInput::HistoryRetryExhausted => {
+                self.recovery_started = None;
                 self.state = SeriesState::Failed {
                     error: SeriesFailure::History("history retry budget exhausted".into()),
                 };
@@ -796,6 +817,7 @@ impl SeriesLifecycle {
                 self.stale_inputs = self.stale_inputs.saturating_add(1);
             }
             SeriesInput::ProviderOffline(_) => {
+                self.start_feed_recovery();
                 self.state = SeriesState::Requested {
                     provider: self.epoch,
                 };
@@ -816,6 +838,7 @@ impl SeriesLifecycle {
                 self.request_recovery(reason, out);
             }
             SeriesInput::Failed(error) => {
+                self.recovery_started = None;
                 self.state = SeriesState::Failed { error };
                 out.push(SeriesEffect::ReportStatus(PresentationStatus::AwaitingData));
             }
@@ -1653,6 +1676,45 @@ mod tests {
                 .any(|effect| effect == SeriesEffect::PublishDelta)
         );
         assert_eq!(effects.status(), Some(PresentationStatus::Live));
+    }
+
+    #[test]
+    fn binance_recovery_waits_for_live_candle_after_current_seed() {
+        let (mut live, clock, epoch, mut ticket) = seeded_live();
+        live.series.provider_id = "binance".into();
+        ticket.series = live.series.clone();
+        let (_guard, incidents) = aeris_observability::install_incident_sink();
+        let mut send = |input| {
+            step(&mut live, clock.as_ref(), SessionPhase::AlwaysOpen, input);
+        };
+        let mut stale = ticket.clone();
+        stale.seq += 1;
+        send(SeriesInput::ProviderOffline(epoch));
+        clock.advance(std::time::Duration::from_secs(2));
+        send(SeriesInput::Online(epoch));
+        send(SeriesInput::HistoryRequested(&ticket));
+        send(SeriesInput::Seeded(Some(&stale)));
+        send(SeriesInput::Candle);
+        send(SeriesInput::Seeded(Some(&ticket)));
+        let recovered = || {
+            incidents
+                .try_iter()
+                .filter(|i| i.provider == "binance")
+                .collect::<Vec<_>>()
+        };
+        assert!(recovered().is_empty());
+        let mut invalid = bar_at(1, 1);
+        invalid.high = 0;
+        assert!(live.accept_bar(invalid).is_err());
+        assert!(recovered().is_empty());
+        live.accept_bar(bar_at(1, 1)).expect("current candle");
+        live.accept_bar(bar_at(2, 2)).expect("following candle");
+        let reports = recovered();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            reports[0].kind,
+            aeris_observability::DiagnosticIncidentKind::FeedRecovered { duration_ms: 2000 }
+        );
     }
 
     #[test]

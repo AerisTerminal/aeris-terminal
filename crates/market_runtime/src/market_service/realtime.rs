@@ -230,6 +230,7 @@ impl SeriesLifecycle {
         self.quiet_stall_recoveries = 0;
         if self.history_ready() {
             if self.ingest(bar)? {
+                self.finish_feed_recovery();
                 self.dirty = true;
             }
         } else if self.buffered.len() == LIVE_BUFFER_CAPACITY {

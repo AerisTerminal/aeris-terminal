@@ -1550,18 +1550,12 @@ impl Coordinator<'_> {
     }
 
     fn report_rithmic_recovery(&mut self, ticket: &HistoryTicket) {
-        if self.history.is_detached(&ticket.series, ticket.provider) {
-            return;
+        if ticket.series.provider_id == "rithmic"
+            && !self.history.is_detached(&ticket.series, ticket.provider)
+            && let Some(live) = self.series.get_mut(&ticket.series)
+        {
+            live.finish_feed_recovery();
         }
-        let Some(started) = self
-            .series
-            .get_mut(&ticket.series)
-            .and_then(|live| live.rithmic_recovery_started.take())
-        else {
-            return;
-        };
-        let elapsed = self.clock.monotonic().saturating_duration_since(started);
-        aeris_observability::report_local_rithmic_recovery(elapsed);
     }
 
     fn install_forming_only_history(

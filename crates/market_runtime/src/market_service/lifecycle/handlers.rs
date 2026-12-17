@@ -217,7 +217,7 @@ impl Coordinator<'_> {
             .iter_mut()
             .filter(|(series, _)| series.provider_id == provider)
             .filter_map(|(series, live)| {
-                live.start_rithmic_recovery();
+                live.start_feed_recovery();
                 live.connected = false;
                 if let Some(trade) = live.trade_model_mut() {
                     trade.connected = false;
@@ -280,7 +280,7 @@ impl Coordinator<'_> {
         }
         for (series, live) in self.series.iter_mut() {
             if series.provider_id == provider {
-                live.rithmic_recovery_started = None;
+                live.recovery_started = None;
                 live.connected = false;
                 if let Some(model) = live.trade_model_mut() {
                     model.connected = false;

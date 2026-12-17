@@ -6479,7 +6479,7 @@ mod tests {
                 .series
                 .trade_lifecycle(&series)
                 .expect("tracking")
-                .rithmic_recovery_started,
+                .recovery_started,
             Some(started),
         );
         clock.advance(Duration::from_secs(2));
@@ -6500,7 +6500,7 @@ mod tests {
                 .series
                 .trade_lifecycle(&series)
                 .expect("tracking")
-                .rithmic_recovery_started,
+                .recovery_started,
             None,
         );
     }
