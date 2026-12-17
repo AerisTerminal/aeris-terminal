@@ -89,6 +89,7 @@ impl SeriesLifecycle {
         self.bars.clear();
         self.forming = None;
         self.buffered.clear();
+        self.candle_revisions.clear();
         self.pending_publications.clear();
         self.connected = false;
         self.state = SeriesState::Requested { provider: None };
@@ -172,6 +173,7 @@ impl SeriesLifecycle {
         forming: Option<FormingBar>,
     ) -> Result<(), String> {
         self.pending_publications.clear();
+        self.candle_revisions.clear();
         let forming = forming.filter(|forming| {
             bars.last()
                 .is_none_or(|last| last.source_sequence < forming.bar.source_sequence)
@@ -289,6 +291,18 @@ impl SeriesLifecycle {
         bar.validate().map_err(|error| error.to_string())?;
         let mut forming = self.forming.map(|forming| forming.bar);
         merge_live_candle(&mut self.bars, &mut forming, bar)?;
+        // Candle repairs are bounded to four closed buckets plus the forming one.
+        let revision = (bar.exchange_timestamp_unix_nanos, candle.source_sequence);
+        if let Some(last) = self.candle_revisions.back_mut()
+            && last.0 == revision.0
+        {
+            *last = revision;
+        } else {
+            if self.candle_revisions.len() == 5 {
+                self.candle_revisions.pop_front();
+            }
+            self.candle_revisions.push_back(revision);
+        }
         self.forming = forming.map(|bar| FormingBar { bar, trades: None });
         if self.bars.len() > LIVE_HANDOFF_HISTORY_BARS {
             let excess = self.bars.len() - LIVE_HANDOFF_HISTORY_BARS;
@@ -1401,7 +1415,9 @@ impl Coordinator<'_> {
             return;
         };
         let open = repair.before.exchange_timestamp_unix_nanos;
-        if open != repair.after.exchange_timestamp_unix_nanos {
+        if open != repair.after.exchange_timestamp_unix_nanos
+            || repair.after.source_sequence <= repair.before.source_sequence
+        {
             return;
         }
         let candidates = self
@@ -1412,6 +1428,9 @@ impl Coordinator<'_> {
                     || live.generation != generation
                     || !live.history_ready()
                     || !live.matches_candle_symbol(&repair.symbol)
+                    || !live
+                        .candle_revisions
+                        .contains(&(open, repair.before.source_sequence))
                 {
                     return None;
                 }
@@ -1454,6 +1473,13 @@ impl Coordinator<'_> {
             ) {
                 if let Some(live) = self.series.candle_mut(&series) {
                     live.bars[index] = bar;
+                    if let Some((_, revision)) = live
+                        .candle_revisions
+                        .iter_mut()
+                        .find(|(stamp, _)| *stamp == open)
+                    {
+                        *revision = repair.after.source_sequence;
+                    }
                 }
                 for publication in &publications {
                     self.publish_current_snapshot(publication);

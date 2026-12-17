@@ -5051,7 +5051,7 @@ mod tests {
     }
 
     #[test]
-    fn candle_repair_rejects_stale_series_or_baseline_and_keeps_forming_tail() {
+    fn candle_repair_requires_matching_live_revision_and_is_idempotent() {
         use super::super::provider_event::{
             ProviderCandleRepair, ProviderCandleSymbol, ProviderEventKind,
         };
@@ -5061,35 +5061,54 @@ mod tests {
         ));
         complete_hyperliquid_history_with_forming(&mut coordinator, &history);
         drop(drain_series_publications(&mut coordinator, consumer));
-        let original = coordinator
-            .engine
-            .series_snapshot(&series)
-            .expect("covering chart");
-        let before = original.bars[1];
+        let before = forming_minute_bar(3, 700, 102);
         let after = MarketBar {
+            source_sequence: 702,
             high: 107,
             close: 105,
             volume: 4,
             ..before
         };
-        let event = |generation, interval: &str, before| super::super::WireProviderEvent {
+        let symbol = || ProviderCandleSymbol {
+            coin: "BTC".into(),
+            interval: "1m".into(),
+        };
+        for bar in [before, forming_minute_bar(4, 701, 103)] {
+            coordinator.handle_provider_event(super::super::WireProviderEvent {
+                provider: "hyperliquid",
+                generation: 1,
+                kind: ProviderEventKind::Candle {
+                    symbol: symbol(),
+                    bar,
+                },
+            });
+        }
+        coordinator.publish_lifecycle_live();
+        drop(drain_series_publications(&mut coordinator, consumer));
+        let original = coordinator
+            .engine
+            .series_snapshot(&series)
+            .expect("live chart");
+        let event = |generation, before| super::super::WireProviderEvent {
             provider: "hyperliquid",
             generation,
             kind: ProviderEventKind::CandleRepair(ProviderCandleRepair {
-                symbol: ProviderCandleSymbol {
-                    coin: "BTC".into(),
-                    interval: interval.into(),
-                },
+                symbol: symbol(),
                 before,
                 after,
             }),
         };
         for stale in [
-            event(0, "1m", before),
-            event(1, "5m", before),
+            event(0, before),
             event(
                 1,
-                "1m",
+                MarketBar {
+                    source_sequence: 69,
+                    ..before
+                },
+            ),
+            event(
+                1,
                 MarketBar {
                     volume: 9,
                     ..before
@@ -5099,19 +5118,25 @@ mod tests {
             coordinator.handle_provider_event(stale);
         }
         assert!(drain_series_publications(&mut coordinator, consumer).is_empty());
-        coordinator.handle_provider_event(event(1, "1m", before));
+        coordinator.handle_provider_event(event(1, before));
         let fixed = coordinator
             .engine
             .series_snapshot(&series)
             .expect("repaired chart");
-        assert_eq!(fixed.bars[1], after);
+        assert_eq!(
+            fixed.bars[3],
+            MarketBar {
+                source_sequence: original.bars[3].source_sequence,
+                ..after
+            }
+        );
         assert_eq!(fixed.bars.last(), original.bars.last());
         assert!(fixed.forming);
         assert_eq!(
             drain_series_publications(&mut coordinator, consumer).len(),
             1
         );
-        coordinator.handle_provider_event(event(1, "1m", before));
+        coordinator.handle_provider_event(event(1, before));
         assert!(drain_series_publications(&mut coordinator, consumer).is_empty());
     }
 

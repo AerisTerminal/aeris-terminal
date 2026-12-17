@@ -265,6 +265,8 @@ pub(super) struct SeriesLifecycle {
     pub(super) bars: Vec<MarketBar>,
     pub(super) forming: Option<FormingBar>,
     pub(super) buffered: VecDeque<MarketBar>,
+    /// Wire revisions of recent live candles; canonical sequences are chart-local.
+    pub(super) candle_revisions: VecDeque<(i64, u64)>,
     pub(super) pending_publications: VecDeque<MarketBar>,
     pub(super) connected: bool,
     pub(super) dirty: bool,
@@ -511,6 +513,7 @@ impl SeriesLifecycle {
             bars: Vec::new(),
             forming: None,
             buffered: VecDeque::with_capacity(LIVE_BUFFER_CAPACITY),
+            candle_revisions: VecDeque::new(),
             pending_publications: VecDeque::with_capacity(LIVE_BUFFER_CAPACITY),
             connected: false,
             dirty: false,

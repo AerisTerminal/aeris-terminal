@@ -330,16 +330,17 @@ pub(crate) type SharedAggregatedCatalog = Arc<RwLock<AggregatedCatalog>>;
 pub(crate) type SharedFormingSeeds = Arc<RwLock<BTreeMap<(String, String), FormingSeed>>>;
 pub(crate) struct FormingSeed {
     bar: MarketBar,
+    received_nanos: i64,
     generation: u64,
     cancelled: Arc<AtomicBool>,
 }
 
 impl FormingSeed {
-    fn current_bar(&self, generation: u64, open_nanos: i64) -> Option<MarketBar> {
+    fn current_bar(&self, generation: u64, open_nanos: i64) -> Option<(MarketBar, i64)> {
         (self.generation == generation
             && !self.cancelled.load(Ordering::Acquire)
             && self.bar.exchange_timestamp_unix_nanos == open_nanos)
-            .then_some(self.bar)
+            .then_some((self.bar, self.received_nanos))
     }
 }
 const MAXIMUM_FORMING_SEEDS: usize = 128;
@@ -843,6 +844,7 @@ pub(crate) fn record_forming_seed(
             (installed.provider_symbol.clone(), wire_iv.to_string()),
             FormingSeed {
                 bar: forming.bar,
+                received_nanos: now_unix_nanos(),
                 generation: request.provider_generation.0.get(),
                 cancelled: Arc::clone(&request.stop),
             },
@@ -1340,8 +1342,8 @@ struct AggregatedLiveBar {
 enum BucketCoverage {
     /// The worker joined part-way through this bucket.
     Partial,
-    /// REST carries the bucket; individual overlapping trades are not identifiable.
-    History,
+    /// The REST response has no last trade ID. Merge only prints past receipt.
+    History(i64),
     /// The worker observed the transition into this bucket.
     Live,
 }
@@ -1363,10 +1365,10 @@ impl LiveBucketTrades {
         }
     }
 
-    fn add_live(&mut self, bar: &mut MarketBar, print: CandlePrint<'_>) {
+    fn add_live(&mut self, bar: &mut MarketBar, print: CandlePrint<'_>) -> bool {
         if let Some(ids) = self.ids.as_mut() {
             if ids.contains(print.id) {
-                return;
+                return false;
             }
             if ids.len() == TRADE_IDS_PER_REPAIR_BUCKET {
                 self.ids = None;
@@ -1375,6 +1377,7 @@ impl LiveBucketTrades {
             }
         }
         self.add(bar, print);
+        true
     }
 
     fn add(&mut self, bar: &mut MarketBar, print: CandlePrint<'_>) {
@@ -1387,6 +1390,7 @@ impl LiveBucketTrades {
             self.last = (print.ts_nanos, print.id.clone());
             bar.close = print.price;
         }
+        bar.source_sequence = print.revision;
         bar.high = bar.high.max(print.price);
         bar.low = bar.low.min(print.price);
         bar.volume = bar.volume.saturating_add(print.quantity);
@@ -1398,6 +1402,7 @@ struct CandlePrint<'a> {
     ts_nanos: i64,
     price: i64,
     quantity: i64,
+    revision: u64,
     id: &'a TradeDedupKey,
 }
 
@@ -1418,7 +1423,7 @@ impl AggregatedLiveBar {
 
     /// Seeds the bootstrap bucket only. REST is authoritative for this bucket:
     /// its OHLCV does not identify which websocket trade IDs it already includes.
-    fn merge_seed(&mut self, seed: MarketBar) {
+    fn merge_seed(&mut self, seed: MarketBar, received_nanos: i64) {
         let seed_open = seed.exchange_timestamp_unix_nanos;
         if self.coverage == BucketCoverage::Partial
             && self
@@ -1426,7 +1431,7 @@ impl AggregatedLiveBar {
                 .is_none_or(|bar| bar.exchange_timestamp_unix_nanos == seed_open)
         {
             self.current = Some(seed);
-            self.coverage = BucketCoverage::History;
+            self.coverage = BucketCoverage::History(received_nanos);
             self.ordering = None;
             self.dirty = false;
         }
@@ -1445,10 +1450,7 @@ impl AggregatedLiveBar {
                 return immediate;
             }
             if open_nanos == cur.exchange_timestamp_unix_nanos {
-                if let Some(ordering) = &mut self.ordering {
-                    ordering.add_live(cur, print);
-                    self.dirty = self.coverage == BucketCoverage::Live;
-                }
+                self.add_to_current(print, false);
                 return immediate;
             }
             // Roll over to a newer bar: flush the closing bar first.
@@ -1466,7 +1468,7 @@ impl AggregatedLiveBar {
             }
         }
         let next = MarketBar {
-            source_sequence: 1,
+            source_sequence: print.revision,
             exchange_timestamp_seconds: open_nanos.div_euclid(1_000_000_000),
             exchange_timestamp_unix_nanos: open_nanos,
             open: print.price,
@@ -1486,19 +1488,46 @@ impl AggregatedLiveBar {
         immediate
     }
 
+    fn add_to_current(&mut self, print: CandlePrint<'_>, recovered: bool) {
+        let Some(bar) = &mut self.current else { return };
+        if bucket_open_unix_nanos(print.ts_nanos, self.period) != bar.exchange_timestamp_unix_nanos
+        {
+            return;
+        }
+        if let BucketCoverage::History(received) = self.coverage {
+            if print.ts_nanos <= received {
+                return;
+            }
+            // Keep the seed's open even if a post-response print arrives out of order.
+            self.ordering.get_or_insert_with(|| LiveBucketTrades {
+                first: (received, print.id.clone()),
+                last: (received, print.id.clone()),
+                ids: Some(HashSet::new()),
+            });
+        }
+        if let Some(ordering) = &mut self.ordering
+            && (!recovered || ordering.ids.is_some())
+            && ordering.add_live(bar, print)
+        {
+            self.dirty |= self.coverage != BucketCoverage::Partial;
+        }
+    }
+
     fn repair_closed(&mut self, print: CandlePrint<'_>) -> Option<(MarketBar, MarketBar)> {
         let open_nanos = bucket_open_unix_nanos(print.ts_nanos, self.period);
         let (bar, ordering) = self
             .closed
             .iter_mut()
             .find(|(bar, _)| bar.exchange_timestamp_unix_nanos == open_nanos)?;
-        if ordering.ids.as_ref()?.len() == TRADE_IDS_PER_REPAIR_BUCKET {
+        let ids = ordering.ids.as_mut()?;
+        if ids.contains(print.id) {
+            return None;
+        }
+        if ids.len() == TRADE_IDS_PER_REPAIR_BUCKET {
             ordering.ids = None;
             return None;
         }
-        if !ordering.ids.as_mut()?.insert(print.id.clone()) {
-            return None;
-        }
+        ids.insert(print.id.clone());
         let before = *bar;
         ordering.add(bar, print);
         Some((before, *bar))
@@ -1512,6 +1541,7 @@ impl AggregatedLiveBar {
             ts_nanos,
             price,
             quantity,
+            revision: ts_nanos.unsigned_abs().saturating_add(1),
             id: &id,
         })
     }
@@ -1632,12 +1662,12 @@ impl AggregatedInstrumentState {
         };
         for (interval, bar_state) in &mut self.live_bars {
             if let Some(seed) = guard.get(&(self.meta.provider_symbol.clone(), interval.clone()))
-                && let Some(bar) = seed.current_bar(
+                && let Some((bar, received_nanos)) = seed.current_bar(
                     generation,
                     bucket_open_unix_nanos(now_nanos, bar_state.period),
                 )
             {
-                bar_state.merge_seed(bar);
+                bar_state.merge_seed(bar, received_nanos);
             }
         }
     }
@@ -1665,6 +1695,7 @@ impl AggregatedInstrumentState {
                 ts_nanos,
                 price: trade.price,
                 quantity: trade.quantity,
+                revision: trade.metadata.source_sequence,
                 id,
             };
             for bar in bar_state.on_live_trade(print) {
@@ -1677,6 +1708,7 @@ impl AggregatedInstrumentState {
         &mut self,
         trade: &MarketTrade,
         id: &TradeDedupKey,
+        revision: u64,
         repairs: &mut BTreeMap<(String, i64), (MarketBar, MarketBar)>,
     ) {
         let Some(ts_nanos) = trade.metadata.timestamps.exchange_unix_nanos else {
@@ -1686,9 +1718,11 @@ impl AggregatedInstrumentState {
             ts_nanos,
             price: snap_price_to_tick(trade.price, self.meta.tick_size_fixed),
             quantity: trade.quantity,
+            revision,
             id,
         };
         for (interval, bar_state) in &mut self.live_bars {
+            bar_state.add_to_current(print, true);
             if let Some((before, after)) = bar_state.repair_closed(print) {
                 repairs
                     .entry((interval.clone(), before.exchange_timestamp_unix_nanos))
@@ -2030,6 +2064,10 @@ impl<'a> AggregateSession<'a> {
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return SessionEnd::Failed,
             };
+            let now_nanos = now_unix_nanos();
+            for state in self.states.values_mut() {
+                state.apply_forming_seeds(resources.seeds, self.generation, now_nanos);
+            }
             while let Some(msg) = next {
                 if !self.handle_venue_ingress(msg) {
                     return SessionEnd::Terminate;
@@ -2045,7 +2083,7 @@ impl<'a> AggregateSession<'a> {
                 self.schedule_background_rest_sync(demand, resources.liquidations);
                 self.backfill_pending = false;
             }
-            self.flush(now, resources.seeds);
+            self.flush(now);
         }
     }
 
@@ -2187,9 +2225,9 @@ impl<'a> AggregateSession<'a> {
                     .any(|requested| requested.provider_symbol == *provider_symbol);
                 let mut repairs = BTreeMap::new();
                 for (dedup_key, raw_trade) in batch_msg.items {
-                    state.repair_trade(&raw_trade, &dedup_key, &mut repairs);
+                    self.seq = self.seq.saturating_add(1).max(1);
+                    state.repair_trade(&raw_trade, &dedup_key, self.seq, &mut repairs);
                     if wants_tape && self.dedup.insert(dedup_key) {
-                        self.seq = self.seq.saturating_add(1).max(1);
                         let stamped = restamp_trade(
                             raw_trade,
                             batch_msg.venue,
@@ -2224,7 +2262,7 @@ impl<'a> AggregateSession<'a> {
         }
     }
 
-    fn flush(&mut self, now: Instant, shared_seeds: &SharedFormingSeeds) {
+    fn flush(&mut self, now: Instant) {
         let Self {
             sink,
             events,
@@ -2236,7 +2274,6 @@ impl<'a> AggregateSession<'a> {
         // and any due trade/candle batches.
         let received_nanos = now_unix_nanos();
         for state in self.states.values_mut() {
-            state.apply_forming_seeds(shared_seeds, generation, received_nanos);
             state.flush_dirty_candles(now, &mut self.candle_batcher);
             if !state.book_dirty
                 || now.saturating_duration_since(state.last_book_publish) < BOOK_PUBLISH_INTERVAL
@@ -2585,7 +2622,29 @@ fn collect_trade_backfill_jobs(
     let mut marked_coinbase = Vec::new();
 
     for (symbol, state) in states {
-        if !wants_trade_backfill(demand, symbol) {
+        let closed_bucket_ids = state.live_bars.values().any(|series| {
+            series.closed.iter().any(|(_, ordering)| {
+                ordering
+                    .ids
+                    .as_ref()
+                    .is_some_and(|ids| ids.len() < TRADE_IDS_PER_REPAIR_BUCKET)
+            })
+        });
+        let forming_bucket_ids = state.live_bars.values().any(|series| {
+            series.coverage != BucketCoverage::Partial
+                && series
+                    .ordering
+                    .as_ref()
+                    .and_then(|ordering| ordering.ids.as_ref())
+                    .is_some()
+        });
+        if !demand
+            .trades
+            .iter()
+            .any(|trade| trade.provider_symbol == *symbol)
+            && !closed_bucket_ids
+            && !forming_bucket_ids
+        {
             continue;
         }
         let want_binance = state.meta.binance.as_ref().and_then(|(kind, wire)| {
@@ -2840,6 +2899,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let stale = FormingSeed {
             bar: seed,
+            received_nanos: 2 * minute + 1,
             generation: 1,
             cancelled: Arc::clone(&cancelled),
         };
@@ -2849,7 +2909,7 @@ mod tests {
         cancelled.store(true, Ordering::Release);
         assert!(stale.current_bar(1, 2 * minute).is_none());
         let mut baseline = AggregatedLiveBar::new(period);
-        baseline.merge_seed(seed);
+        baseline.merge_seed(seed, 2 * minute + 1);
         assert_eq!(baseline.on_trade(2 * minute + 1, 115, 3).len(), 0);
         let expected = baseline.on_trade(4 * minute + 1, 125, 4);
 
@@ -2859,7 +2919,7 @@ mod tests {
         let mut switched = AggregatedLiveBar::new(period);
         let provisional = switched.on_trade(2 * minute + 1, 115, 3);
         let actual = switched.on_trade(4 * minute + 1, 125, 4);
-        switched.merge_seed(seed);
+        switched.merge_seed(seed, 2 * minute + 1);
         assert!(
             provisional.is_empty(),
             "do not publish a partial bootstrap bucket"
@@ -2894,11 +2954,14 @@ mod tests {
         let ids = input.map(|(timestamp, _, _, _)| {
             TradeDedupKey::Numeric(VenueKind::Binance, AggSymbolId(1), timestamp.unsigned_abs())
         });
-        for ((ts_nanos, price, quantity, missing), id) in input.iter().copied().zip(&ids) {
+        for (index, ((ts_nanos, price, quantity, missing), id)) in
+            input.iter().copied().zip(&ids).enumerate()
+        {
             let print = CandlePrint {
                 ts_nanos,
                 price,
                 quantity,
+                revision: index as u64 + 1,
                 id,
             };
             drop(baseline.on_live_trade(print));
@@ -2907,12 +2970,15 @@ mod tests {
             }
         }
         assert_ne!(interrupted.closed[0].0, baseline.closed[0].0);
-        for (index, accepted) in [(5, true), (3, true), (2, false), (1, true), (1, false)] {
+        for (revision, (index, accepted)) in
+            (8..).zip([(5, true), (3, true), (2, false), (1, true), (1, false)])
+        {
             let (ts_nanos, price, quantity, _) = input[index];
             let print = CandlePrint {
                 ts_nanos,
                 price,
                 quantity,
+                revision,
                 id: &ids[index],
             };
             assert!(
@@ -2923,7 +2989,13 @@ mod tests {
             assert_eq!(repair.is_some(), accepted);
         }
         for ((actual, _), (expected, _)) in interrupted.closed.iter().zip(&baseline.closed) {
-            assert_eq!(actual, expected);
+            assert_eq!(
+                *actual,
+                MarketBar {
+                    source_sequence: actual.source_sequence,
+                    ..*expected
+                }
+            );
         }
         assert_eq!(
             interrupted.current, baseline.current,
@@ -2984,7 +3056,7 @@ mod tests {
     }
 
     #[test]
-    fn forming_seed_preserves_mid_bar_open_high_low_before_or_after_first_trade() {
+    fn forming_seed_preserves_history_and_resumes_live_updates_in_the_open_interval() {
         let period = BarPeriod::time(60).expect("valid bar period");
         let t0 = 60_000_000_000_i64;
         let seed = MarketBar {
@@ -3000,24 +3072,25 @@ mod tests {
 
         // Case 1: History seed arrives before first live trade.
         let mut live_before = AggregatedLiveBar::new(period);
-        live_before.merge_seed(seed);
+        live_before.merge_seed(seed, t0 + 57_000_000_000);
         assert!(!live_before.dirty);
         assert_eq!(
             live_before.on_trade(t0 + 58_000_000_000, 60_645, 2).len(),
             0
         );
+        assert!(live_before.dirty);
         let cur = live_before
             .current
             .expect("live_before.current should be present");
         assert_eq!(
             (cur.open, cur.high, cur.low, cur.close, cur.volume),
-            (60_611, 60_660, 60_610, 60_641, 158)
+            (60_611, 60_660, 60_610, 60_645, 160)
         );
 
         // Case 2: Live trade arrives at :58 before history seed finishes.
         let mut live_after = AggregatedLiveBar::new(period);
         assert_eq!(live_after.on_trade(t0 + 58_000_000_000, 60_641, 1).len(), 0);
-        live_after.merge_seed(seed);
+        live_after.merge_seed(seed, t0 + 58_000_000_000);
         assert!(!live_after.dirty);
         let cur = live_after
             .current
@@ -3068,10 +3141,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn aggregated_instrument_includes_coinbase_in_venue_count_and_label() {
+    fn btc_spot_fixture() -> AggregatedInstrument {
         let key = CanonicalCryptoKey::new("BTC", "USDC", CryptoMarketKind::Spot);
-        let inst = AggregatedInstrument {
+        AggregatedInstrument {
             provider_symbol: key.to_string(),
             instrument_id: key.aggregated_instrument_id(),
             display_symbol: key.display_symbol(),
@@ -3085,9 +3157,96 @@ mod tests {
             okx: None,
             coinbase: Some("BTC-USD".to_string()),
             hyperliquid: None,
-        };
+        }
+    }
+
+    #[test]
+    fn aggregated_instrument_includes_coinbase_in_venue_count_and_label() {
+        let inst = btc_spot_fixture();
         assert_eq!(inst.venue_count(), 2);
         assert_eq!(inst.venue_label(), "Binance + Coinbase");
+    }
+
+    #[test]
+    fn candle_only_rest_repairs_wait_for_a_trade_built_bucket() {
+        use crate::crypto_runtime::{CryptoCandleDemand, CryptoInstrumentDemand};
+        let state = AggregatedInstrumentState::new(AggSymbolId(1), btc_spot_fixture());
+        let symbol = state.meta.provider_symbol.clone();
+        let mut states = BTreeMap::from([(symbol.clone(), state)]);
+        let demand = CryptoDemand {
+            candles: vec![CryptoCandleDemand {
+                instrument: CryptoInstrumentDemand {
+                    provider_symbol: symbol.clone(),
+                    ..Default::default()
+                },
+                interval: "1m".into(),
+            }],
+            ..Default::default()
+        };
+        let mut connections = AggregateConnectivity::default();
+        connections.on_lane_connected(VenueLane::BinanceSpot);
+        let jobs = |states: &BTreeMap<String, AggregatedInstrumentState>| {
+            collect_trade_backfill_jobs(
+                &demand,
+                states,
+                &connections,
+                &mut BTreeSet::new(),
+                &mut BTreeSet::new(),
+            )
+            .0
+        };
+        assert!(jobs(&states).is_empty(), "no eligible candle is held");
+        let mut live = AggregatedLiveBar::new(BarPeriod::time(60).expect("minute"));
+        live.on_trade(59_000_000_000, 100, 1);
+        live.on_trade(61_000_000_000, 101, 1);
+        states
+            .get_mut(&symbol)
+            .expect("fixture state")
+            .live_bars
+            .insert("1m".into(), live);
+        assert_eq!(jobs(&states).len(), 1);
+    }
+
+    #[test]
+    fn recovered_trade_reaches_the_forming_bar_even_when_the_tape_dedups_live() {
+        let mut state = AggregatedInstrumentState::new(AggSymbolId(1), btc_spot_fixture());
+        let mut live = AggregatedLiveBar::new(BarPeriod::time(60).expect("minute"));
+        live.on_trade(59_000_000_000, 100, 1);
+        live.on_trade(61_000_000_000, 100_000_000, 2);
+        state.live_bars.insert("1m".into(), live);
+        let id = TradeDedupKey::Numeric(VenueKind::Binance, state.symbol_id, 42);
+        let item = VenueTradeItem {
+            symbol_id: state.symbol_id,
+            dedup_key: id.clone(),
+            subscribed_unix_nanos: 60_000_000_000,
+            price: 102_000_000,
+            quantity: 3,
+            exchange_unix_nanos: 62_000_000_000,
+            received_unix_nanos: 62_000_000_000,
+            aggressor: aeris_market_data::AggressorSide::Buy,
+            trade_id: crate::aggregated_crypto_venues::TradeIdRepr::Numeric(42),
+        };
+        let trade = materialize_venue_trade(
+            VenueKind::Binance,
+            &item,
+            &state.meta.instrument_id,
+            state.meta.tick_size_fixed,
+            1,
+            3,
+        )
+        .expect("trade");
+        let mut tape = TradeDedupRing::new(16);
+        let mut repairs = BTreeMap::new();
+        state.repair_trade(&trade, &id, 3, &mut repairs);
+        assert!(tape.insert(id.clone()));
+        state.repair_trade(&trade, &id, 4, &mut repairs);
+        assert!(!tape.insert(id));
+        let bar = state.live_bars["1m"].current.expect("forming candle");
+        assert_eq!(
+            (bar.close, bar.volume, bar.source_sequence),
+            (102_000_000, 5, 3)
+        );
+        assert!(repairs.is_empty(), "forming update isn't a closed repair");
     }
 
     #[test]
