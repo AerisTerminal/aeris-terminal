@@ -473,6 +473,20 @@ impl SymbolBrowser {
         &mut self,
         query: &str,
     ) -> Result<Vec<SymbolSearchRequest>, &'static str> {
+        self.plan_search(query, false)
+    }
+
+    /// Closing clears the field while providers may still be answering old text.
+    /// Reuse only work for the visible query, independently for each provider.
+    pub(super) fn reopen(&mut self, query: &str) -> Result<Vec<SymbolSearchRequest>, &'static str> {
+        self.plan_search(query, self.query.as_deref() == Some(query.trim()))
+    }
+
+    fn plan_search(
+        &mut self,
+        query: &str,
+        reuse_current: bool,
+    ) -> Result<Vec<SymbolSearchRequest>, &'static str> {
         let query = query.trim();
         validate_query(query)?;
         let request_id = self.next_request_id();
@@ -482,6 +496,9 @@ impl SymbolBrowser {
             .lanes
             .iter_mut()
             .filter_map(|lane| {
+                if reuse_current && (lane.pending.is_some() || lane.lists(query)) {
+                    return None;
+                }
                 lane.opening = None;
                 if lane.narrow_contracts(query) {
                     return None;
@@ -810,7 +827,7 @@ impl SymbolBrowser {
         self.lanes.iter().any(|lane| !lane.results.is_empty())
     }
 
-    /// Whether the shown results answer `query`, so reopening the menu needs no new search.
+    #[cfg(test)]
     pub(crate) fn lists_query(&self, query: &str) -> bool {
         let query = query.trim();
         self.lanes.iter().any(|lane| lane.lists(query))

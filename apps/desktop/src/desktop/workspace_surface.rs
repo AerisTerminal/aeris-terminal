@@ -4554,6 +4554,7 @@ impl WorkspaceSurface {
     }
 
     pub(super) fn poll_market_worker(&mut self, cx: &mut Context<Self>) -> usize {
+        let selection_pending = self.market_state.symbol_selection_pending;
         let chart_was_missing = self.chart.is_none();
         let (messages, disconnected) = self
             .market_worker
@@ -4572,6 +4573,12 @@ impl WorkspaceSurface {
         });
         for message in messages {
             self.apply_market_worker_message(message, cx);
+        }
+        if selection_pending
+            && !self.market_state.symbol_selection_pending
+            && self.chrome.is_overlay_open(ChromeOverlay::Instrument)
+        {
+            self.refresh_instrument_listing(cx);
         }
         if disconnected && !matches!(self.connection_state, Some(FeedConnectionState::Stopped)) {
             self.provider_failure_detail = None;
@@ -5536,16 +5543,17 @@ drop(app.attach_compiled_wasm_study_to_chart(&id_for_attach,revision,CachedUserW
     }
 
     fn refresh_instrument_listing(&mut self, cx: &mut Context<Self>) {
-        let query = self.symbol_entry.query(cx);
-        if !instrument_listing_refresh_needed(
-            self.symbol_entry.browser(),
-            self.market_state.symbol_selection_pending,
-            &query,
-        ) {
+        if self.market_state.symbol_selection_pending {
             return;
         }
-        // The search path posts its own keyed failure notice.
-        self.search_symbol_query(&query, cx);
+        let query = self.symbol_entry.query(cx);
+        let Ok(requests) = self.symbol_entry.browser_mut().reopen(&query) else {
+            Self::post_symbol_search_notice(tr!(workspace::MARKET_QUERY_TOO_LONG), cx);
+            return;
+        };
+        for request in requests {
+            self.dispatch_symbol_search(request, cx);
+        }
     }
 
     fn post_symbol_search_notice(detail: &'static str, cx: &mut Context<Self>) {

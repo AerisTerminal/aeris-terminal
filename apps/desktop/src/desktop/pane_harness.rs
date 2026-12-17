@@ -5618,6 +5618,42 @@ fn chart_provider_search(pane: &mut WorkspaceSurface, query: &str) -> SymbolSear
 }
 
 #[gpui::test]
+fn reopening_all_providers_supersedes_a_slow_previous_query(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (harness, cx) = PaneHarness::open(cx);
+    let commands = harness.commands.as_ref().expect("commands");
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.symbol_entry.set_scope(SymbolSearchScope::All);
+            pane.open_chrome_overlay(ChromeOverlay::Instrument, window, cx);
+            provider_searches(commands);
+            pane.search_symbol_query("NQH7", cx);
+            pane.close_chrome_overlay(window, cx);
+        });
+    });
+    let old = provider_searches(commands);
+    let slow = old.iter().find(|q| q.provider == "okx").expect("OKX query");
+    cx.update(|window, cx| {
+        harness.pane.update(cx, |pane, cx| {
+            pane.open_chrome_overlay(ChromeOverlay::Instrument, window, cx);
+        });
+    });
+    let fresh = provider_searches(commands);
+    let listing = fresh
+        .iter()
+        .find(|q| q.provider == "rithmic" && q.query.is_empty())
+        .expect("reopening an empty field must request the Rithmic listing");
+    complete_fixture_search(&harness, listing, nq_contract("NQH7", "CME", "20270319"));
+    complete_fixture_search(&harness, slow, nq_contract("STALE", "OKX", "20270319"));
+    harness.pane.update(cx, |pane, cx| {
+        pane.poll_market_worker(cx);
+        let entries = pane.instrument_entries(cx);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].label, "NQH7");
+    });
+}
+
+#[gpui::test]
 fn pane_harness_all_providers_search_shows_each_answer_as_it_arrives(cx: &mut TestAppContext) {
     let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
     let (harness, cx) = PaneHarness::open(cx);

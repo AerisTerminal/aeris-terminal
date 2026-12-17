@@ -191,6 +191,31 @@ fn finish_other_lanes(browser: &mut SymbolBrowser, rest: &[SymbolSearchRequest])
 }
 
 #[test]
+fn reopening_after_selection_restores_only_the_consumed_provider() {
+    let mut browser = SymbolBrowser::new(SymbolSearchScope::All);
+    let requests = browser.begin_search("").expect("listing");
+    let id = |provider| {
+        requests
+            .iter()
+            .find(|q| q.provider == provider)
+            .expect("provider")
+            .request_id
+    };
+    assert!(browser.apply_results(
+        RITHMIC,
+        id(RITHMIC),
+        vec![contract("NQH7", "NQ", "20270319")]
+    ));
+    assert!(browser.apply_results(HYPERLIQUID, id(HYPERLIQUID), vec![market("BTC")]));
+    assert!(browser.consume_completed_search(RITHMIC, id(RITHMIC)));
+    let restored = browser.reopen("").expect("reopen");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].provider, RITHMIC);
+    assert_eq!(labels(&browser), ["BTC-USDC"]);
+    assert_eq!(browser.reopen("").expect("already refreshing"), []);
+}
+
+#[test]
 fn narrowing_a_confirmed_futures_search_keeps_the_contract_selectable() {
     let mut browser = single();
     let root = begin(&mut browser, "NQ");

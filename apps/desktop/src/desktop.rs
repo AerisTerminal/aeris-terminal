@@ -808,18 +808,6 @@ fn instrument_interval(
         .unwrap_or(interval)
 }
 
-/// The instrument menu opens on the results for its current query, an empty one
-/// listing the provider's markets or products. A completed chart selection consumes
-/// the search it came from (one-shot selection authorization), and closing the menu
-/// clears the query, so an idle browser that no longer lists `query` searches again.
-fn instrument_listing_refresh_needed(
-    browser: &SymbolBrowser,
-    selection_pending: bool,
-    query: &str,
-) -> bool {
-    !selection_pending && !browser.lists_query(query) && !browser.search_pending()
-}
-
 #[cfg(feature = "diagnostics")]
 const FOREGROUND_INTERACTION_SAMPLE_CAPACITY: usize = 128;
 
