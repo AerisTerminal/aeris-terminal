@@ -614,13 +614,12 @@ impl PanePresentation {
     }
 }
 
+type WorkspaceChartBinding = (InstallProviderInstrument, ChartInterval, Option<(i64, i64)>);
+
 impl WorkspaceSurface {
     /// The displayed chart supplies both the saved market binding and its
     /// viewport. A committed but unpainted replacement must not mix the two.
-    pub(super) fn workspace_chart_binding(
-        &self,
-        cx: &App,
-    ) -> Option<(InstallProviderInstrument, ChartInterval, Option<(i64, i64)>)> {
+    pub(super) fn workspace_chart_binding(&self, cx: &App) -> Option<WorkspaceChartBinding> {
         let retained = self.chart_pane_controller.retained_chart_target();
         let retained_replay = retained
             .and_then(|target| target.product.as_ref())
@@ -4449,26 +4448,9 @@ impl WorkspaceSurface {
         }
         // Don't replace A's rollback binding with B if B never installed.
         if outgoing_is_displayed {
-            self.chart_pane_controller
-                .remember_previous_selection(self.product.clone(), self.interval);
-            self.restore_descriptor.clone_from(&self.descriptor);
-            self.restore_provider_display_name
-                .clone_from(&self.provider_display_name);
+            self.retain_displayed_binding();
         }
-        let bound = self
-            .pending_descriptor
-            .as_ref()
-            .is_some_and(|(bound, _)| *bound == sequence);
-        if bound {
-            self.descriptor = self
-                .pending_descriptor
-                .take()
-                .map(|(_, descriptor)| descriptor);
-            self.provider_display_name = self
-                .pending_provider_display_name
-                .take()
-                .map(|(_, name)| name);
-        }
+        let bound = self.adopt_pending_descriptor(sequence);
         // Capture presentation against the chart's current instrument before
         // mutating the pending selection. Timeframe replacement can reuse
         // drawings; a symbol replacement must not carry price-anchored drawings
@@ -4523,6 +4505,33 @@ impl WorkspaceSurface {
         self.chart_state = ChartState::Loading;
         self.sync_order_book_demand(cx);
         cx.notify();
+    }
+
+    fn retain_displayed_binding(&mut self) {
+        self.chart_pane_controller
+            .remember_previous_selection(self.product.clone(), self.interval);
+        self.restore_descriptor.clone_from(&self.descriptor);
+        self.restore_provider_display_name
+            .clone_from(&self.provider_display_name);
+    }
+
+    fn adopt_pending_descriptor(&mut self, sequence: u64) -> bool {
+        if self
+            .pending_descriptor
+            .as_ref()
+            .is_none_or(|(bound, _)| *bound != sequence)
+        {
+            return false;
+        }
+        self.descriptor = self
+            .pending_descriptor
+            .take()
+            .map(|(_, descriptor)| descriptor);
+        self.provider_display_name = self
+            .pending_provider_display_name
+            .take()
+            .map(|(_, name)| name);
+        true
     }
 
     /// Restores the selection a failed switch was replacing.

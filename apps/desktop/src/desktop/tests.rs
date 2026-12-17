@@ -1439,7 +1439,7 @@ mod timeframe_input {
             market_projection_channel(NonZeroUsize::new(8).expect("mailbox capacity"));
         let (terminal, requests, cx) =
             terminal_harness_with_requests(cx, lifecycle, None, product, messages);
-        let surface = cx.read(|cx| terminal.read(cx).active_surface().clone());
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
         publish_snapshot(&surface, cx);
         surface.update(cx, |pane, cx| {
             pane.chart
@@ -1459,12 +1459,9 @@ mod timeframe_input {
                 .remove(0)
         };
         let before = cx.read(saved);
-        assert!(
-            before.viewport_start_unix_nanos.is_some(),
-            "a panned viewport is saved"
-        );
+        assert!(before.viewport_start_unix_nanos.is_some());
         surface.update(cx, |pane, cx| {
-            assert!(pane.select_interval(ChartInterval::Minute5, cx))
+            assert!(pane.select_interval(ChartInterval::Minute5, cx));
         });
         let sequence = requests
             .try_iter()
