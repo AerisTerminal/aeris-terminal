@@ -4754,7 +4754,11 @@ mod trading_corruption_tests {
     #[test]
     fn quarantine_respects_native_open_handle_semantics() {
         use std::io::Read as _;
-        let [database, wal, shm] = database_fixture("native-handle");
+        let paths = database_fixture("native-handle");
+        #[cfg(target_os = "macos")]
+        let [database, ..] = paths;
+        #[cfg(target_os = "windows")]
+        let [database, wal, shm] = paths;
         let directory = database.parent().expect("trading folder");
         let root = directory.parent().expect("fixture parent");
         let mut database_handle = fs::File::open(&database).expect("live database handle");
