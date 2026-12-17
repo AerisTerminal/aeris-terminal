@@ -2,7 +2,7 @@ use super::{
     BTreeMap, ClientOrderId, Connection, ContractDate, ContractMetadata, FixedPoint,
     InstrumentClass, InstrumentDecimal, InstrumentId, InstrumentMetadataProvenance, Order,
     OrderEvent, OrderEventId, OrderEventKind, OrderId, OrderSide, OrderStatus, OrderType,
-    PriceGrid, SessionHours, StepTx, TimeInForce, TradingAccountId, TradingInstrument,
+    PriceGrid, SessionHours, StepTx, StoreError, TimeInForce, TradingAccountId, TradingInstrument,
     TradingProvenance, TradingStore, Transaction, Value, VecDeque, database_error, fixed, json,
     json_i64, json_string, json_u64, optional_fixed, params, split_optional, sqlite_i64,
     sqlite_u64,
@@ -339,14 +339,14 @@ impl TradingStore {
         transaction.commit().map_err(database_error)
     }
 
-    pub(crate) fn deal_only_mirror(&self, order_id: &OrderId) -> Result<bool, String> {
+    pub(crate) fn deal_only_mirror(&self, order_id: &OrderId) -> Result<bool, StoreError> {
         self.connection
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM broker_orders WHERE order_id = ?1 AND deal_only = 1)",
                 [order_id.as_str()],
                 |row| row.get(0),
             )
-            .map_err(database_error)
+            .map_err(|error| StoreError::from(database_error(error)))
     }
 
     /// Persists one broker order transition. `binding` records the broker order id the

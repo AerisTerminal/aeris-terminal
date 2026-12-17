@@ -8,8 +8,8 @@ use crate::book::lifecycle::ReportBinding;
 use crate::core::ledger::{CostBasis, TradeCycle};
 use crate::venue::{VenueEvent, VenueRequest, VenueUpdate};
 use crate::{
-    BROKER_VENUE_UNAVAILABLE, FlattenOutcome, ModifyOrder, MoveBracketLevel, PendingExit,
-    PlaceOrder, TradingCore, TradingInstrument, TradingProvenance, UnaccountedCause,
+    BROKER_VENUE_UNAVAILABLE, FlattenOutcome, ModifyOrder, MoveBracketLevel, OrderCommandError,
+    PendingExit, PlaceOrder, TradingCore, TradingInstrument, TradingProvenance, UnaccountedCause,
     store::BrokerFillRecord,
 };
 use aeris_instruments::InstrumentId;
@@ -1575,7 +1575,7 @@ impl TradingCore {
         current: &Order,
         report: &BrokerOrder,
         state: BrokerOrderState,
-    ) -> Result<Option<ReportBinding>, String> {
+    ) -> Result<Option<ReportBinding>, OrderCommandError> {
         if current.status.is_open() {
             return Ok(Some(if self.broker_order_id(&current.id).is_none() {
                 ReportBinding::New
@@ -1585,7 +1585,12 @@ impl TradingCore {
         }
         // A deal alone cannot tell us how much remains. Only the first authoritative
         // report for that very binding can replace its provisional terminal state.
-        if current.status != OrderStatus::Filled || !self.store.deal_only_mirror(&current.id)? {
+        if current.status != OrderStatus::Filled
+            || !self
+                .store
+                .deal_only_mirror(&current.id)
+                .map_err(|error| error.to_string())?
+        {
             return Ok(None);
         }
         if current.instrument_id != report.instrument_id
@@ -1632,7 +1637,10 @@ impl TradingCore {
             }
             return Ok(());
         };
-        let Some(binding) = self.report_binding(&current, report, state)? else {
+        let Some(binding) = self
+            .report_binding(&current, report, state)
+            .map_err(|error| error.to_string())?
+        else {
             return Ok(());
         };
         if report.quantity.scale() != current.quantity.scale()
