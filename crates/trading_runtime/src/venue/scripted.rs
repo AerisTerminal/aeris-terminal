@@ -925,7 +925,8 @@ fn working_snapshot_corrects_only_the_unconfirmed_deal_mirror() {
         quantity: point(5, 0),
         limit_price: Some(point(9_000, 2)),
         client_order_id: None,
-        ..report(&mirror, "501", 1)
+        // Rithmic translates an omitted cumulative quantity to zero.
+        ..report(&mirror, "501", 0)
     };
     service.shutdown_for_test("shutdown");
     let service = start_service(&directory);
@@ -954,8 +955,10 @@ fn working_snapshot_corrects_only_the_unconfirmed_deal_mirror() {
     assert_eq!(order.order_type, OrderType::Limit);
     assert_eq!(order.limit_price, open.limit_price);
     assert_eq!(order.time_in_force, TimeInForce::GoodTillCancelled);
-    inbox.push(snapshot).expect("repeat reconcile");
-    assert_eq!(service.snapshot().expect("replayed").orders, after.orders);
+    for _ in 0..2 {
+        inbox.push(snapshot.clone()).expect("repeat reconcile");
+        assert_eq!(service.snapshot().expect("replayed").orders, after.orders);
+    }
     assert_broker_orders_survive_restart(&directory, &service);
 }
 

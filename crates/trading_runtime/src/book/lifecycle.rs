@@ -397,8 +397,8 @@ pub(crate) fn apply_reported_terms(
         }
     }
     order.quantity = report.quantity;
-    // A first terms report may omit cumulative size. It cannot unfill an execution.
-    if mirror.is_none() || report.filled_quantity.units() >= order.filled_quantity.units() {
+    // An ordinary report may omit cumulative size. It cannot unfill an execution.
+    if report.filled_quantity.units() >= order.filled_quantity.units() {
         order.filled_quantity = report.filled_quantity;
     }
     if matches!(order.order_type, OrderType::Limit | OrderType::StopLimit) {
@@ -445,6 +445,9 @@ pub(crate) fn broker_report(
             return Ok(None);
         }
         return Ok(broker_refusal(current.clone(), owner_unix_nanos)?.map(|order| (order, kind)));
+    }
+    if updated.quantity.units() < updated.filled_quantity.units() {
+        return Err(LifecycleError::InvalidQuantity);
     }
     updated.status = status;
     if status == OrderStatus::Filled {
