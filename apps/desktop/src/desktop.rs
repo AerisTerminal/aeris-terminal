@@ -4773,17 +4773,22 @@ mod trading_corruption_tests {
             drop(locked);
         }
         #[cfg(target_os = "macos")]
-        database_handle
-            .try_lock_shared()
-            .expect("advisory database lock");
-
-        let archived = quarantine(&database).expect("whole group archives");
+        let archived = {
+            database_handle
+                .try_lock_shared()
+                .expect("advisory database lock");
+            quarantine(&database).expect("whole group archives")
+        };
         let mut original = Vec::new();
         database_handle
             .read_to_end(&mut original)
             .expect("existing handle keeps its bytes");
         assert_eq!(original, b"database");
         drop(database_handle);
+
+        // Windows can deny a directory rename while a child file is still open.
+        #[cfg(target_os = "windows")]
+        let archived = quarantine(&database).expect("closed database group archives");
         assert_database_files([
             archived.clone(),
             archived.with_extension("sqlite3-wal"),
