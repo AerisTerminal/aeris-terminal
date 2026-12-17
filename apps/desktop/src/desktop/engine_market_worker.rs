@@ -1291,7 +1291,7 @@ mod tests {
             .try_select_provider(provider_selection.clone())
             .expect("provider selection queued");
         pane.worker
-            .try_set_chart_viewport(100, 200)
+            .try_set_chart_viewport_with_context(7, 100, 200, None, None)
             .expect("viewport queued after click");
         assert!(matches!(
             record.endpoint.commands.try_recv(),

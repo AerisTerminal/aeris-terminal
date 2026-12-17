@@ -1267,7 +1267,7 @@ impl WorkspaceSurface {
             self.sync_outbox.interval = Some(interval);
             self.chart_pane_controller.request(sequence);
             self.chart_pane_controller
-                .set_pending_target(sequence, interval, None);
+                .set_pending_target(sequence, interval, None, None);
             self.chart_state = ChartState::Loading;
             self.clear_chart_failure(cx);
             Self::clear_indicator_failure("series_selection", cx);
@@ -1336,8 +1336,12 @@ impl WorkspaceSurface {
         };
         self.sync_outbox.instrument = Some(instrument.clone());
         self.chart_pane_controller.request(sequence);
-        self.chart_pane_controller
-            .set_pending_target(sequence, interval, Some(instrument.clone()));
+        self.chart_pane_controller.set_pending_target(
+            sequence,
+            interval,
+            Some(instrument.clone()),
+            None,
+        );
         self.chart_state = ChartState::Loading;
         self.clear_chart_failure(cx);
         Self::clear_indicator_failure("series_selection", cx);
@@ -2657,8 +2661,12 @@ impl WorkspaceSurface {
             if self.chart_pane_controller.is_pending(sequence) {
                 self.provider_failure_detail = None;
                 self.clear_chart_failure(cx);
-                self.chart_pane_controller
-                    .set_pending_target(sequence, interval, Some(instrument));
+                self.chart_pane_controller.set_pending_target(
+                    sequence,
+                    interval,
+                    Some(instrument),
+                    None,
+                );
                 self.commit_pending_selection(sequence, cx);
             }
         } else if self.chart_pane_controller.reject(sequence) {
@@ -4311,7 +4319,7 @@ impl WorkspaceSurface {
         self.market_state.symbol_selection_pending = false;
         self.sync_outbox.instrument = Some(instrument.clone());
         self.chart_pane_controller
-            .set_pending_target(sequence, interval, Some(instrument));
+            .set_pending_target(sequence, interval, Some(instrument), None);
         self.commit_pending_selection(sequence, cx);
     }
 
@@ -4528,8 +4536,7 @@ impl WorkspaceSurface {
         if let Some(sequence) = restored {
             self.chart_pane_controller.request(sequence);
             self.chart_pane_controller
-                .set_pending_target(sequence, interval, None);
-            self.chart_pane_controller.set_rollback_viewport(viewport);
+                .set_pending_target(sequence, interval, None, viewport);
         }
         cx.notify();
     }

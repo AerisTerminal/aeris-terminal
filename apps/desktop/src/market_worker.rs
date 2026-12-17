@@ -1011,28 +1011,6 @@ impl MarketDataWorker {
         }
     }
 
-    /// Persists a changed chart viewport through the worker boundary without blocking.
-    ///
-    /// # Errors
-    /// Returns why the update was not queued: the bounded command mailbox is full or disconnected.
-    pub fn try_set_chart_viewport(
-        &self,
-        start_unix_nanos: i64,
-        end_unix_nanos: i64,
-    ) -> Result<(), MarketWorkerSendError> {
-        let selection_generation = self
-            .engine_selection_sequence
-            .as_ref()
-            .map_or(0, |sequence| sequence.load(Ordering::Acquire));
-        self.try_set_chart_viewport_with_context(
-            selection_generation,
-            start_unix_nanos,
-            end_unix_nanos,
-            None,
-            None,
-        )
-    }
-
     /// Reports the visible chart range together with optional pane pixel geometry and theme palette.
     ///
     /// # Errors
@@ -3623,7 +3601,7 @@ mod tests {
         );
 
         worker
-            .try_set_chart_viewport(1, 2)
+            .try_set_chart_viewport_with_context(7, 1, 2, None, None)
             .expect("viewport fills the ordinary command mailbox");
         let selection = SelectProviderInstrument {
             startup_resolve: false,

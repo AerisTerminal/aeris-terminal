@@ -8,9 +8,9 @@ use crate::book::lifecycle::ReportBinding;
 use crate::core::ledger::{CostBasis, TradeCycle};
 use crate::venue::{VenueEvent, VenueRequest, VenueUpdate};
 use crate::{
-    BROKER_VENUE_UNAVAILABLE, FlattenOutcome, ModifyOrder, MoveBracketLevel, OrderCommandError,
-    PendingExit, PlaceOrder, TradingCore, TradingInstrument, TradingProvenance, UnaccountedCause,
-    store::BrokerFillRecord,
+    BROKER_VENUE_UNAVAILABLE, FlattenOutcome, ModifyOrder, MoveBracketLevel, PendingExit,
+    PlaceOrder, TradingCore, TradingInstrument, TradingProvenance, UnaccountedCause,
+    store::{BrokerFillRecord, StoreError},
 };
 use aeris_instruments::InstrumentId;
 use aeris_trading::{
@@ -1575,7 +1575,7 @@ impl TradingCore {
         current: &Order,
         report: &BrokerOrder,
         state: BrokerOrderState,
-    ) -> Result<Option<ReportBinding>, OrderCommandError> {
+    ) -> Result<Option<ReportBinding>, StoreError> {
         if current.status.is_open() {
             return Ok(Some(if self.broker_order_id(&current.id).is_none() {
                 ReportBinding::New
@@ -1585,12 +1585,7 @@ impl TradingCore {
         }
         // A deal alone cannot tell us how much remains. Only the first authoritative
         // report for that very binding can replace its provisional terminal state.
-        if current.status != OrderStatus::Filled
-            || !self
-                .store
-                .deal_only_mirror(&current.id)
-                .map_err(|error| error.to_string())?
-        {
+        if current.status != OrderStatus::Filled || !self.store.deal_only_mirror(&current.id)? {
             return Ok(None);
         }
         if current.instrument_id != report.instrument_id
@@ -1598,7 +1593,9 @@ impl TradingCore {
             || report.quantity.units() < current.filled_quantity.units()
             || report.filled_quantity.units() < 0
         {
-            return Err("broker order report conflicts with its recorded deals".into());
+            return Err(StoreError::Other(
+                "broker order report conflicts with its recorded deals".into(),
+            ));
         }
         // A terminal confirmation still seals the binding even when the venue
         // omitted its price type. Never infer a type for a working order.

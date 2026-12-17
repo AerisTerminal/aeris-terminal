@@ -88,19 +88,14 @@ impl ChartPaneController {
         generation: u64,
         interval: ChartInterval,
         product: Option<InstallProviderInstrument>,
+        viewport: Option<(i64, i64)>,
     ) {
         if self.is_pending(generation) {
             self.pending_target = Some(PendingChartTarget {
                 interval,
                 product,
-                viewport: None,
+                viewport,
             });
-        }
-    }
-
-    pub(super) fn set_rollback_viewport(&mut self, viewport: Option<(i64, i64)>) {
-        if let Some(target) = &mut self.pending_target {
-            target.viewport = viewport;
         }
     }
 
@@ -335,11 +330,11 @@ mod tests {
     fn pending_target_follows_only_the_current_request_and_is_consumed() {
         let mut pane = ChartPaneController::default();
         pane.request(7);
-        pane.set_pending_target(7, ChartInterval::Minute5, None);
+        pane.set_pending_target(7, ChartInterval::Minute5, None, None);
         pane.request(8);
-        pane.set_pending_target(7, ChartInterval::Day1, None);
+        pane.set_pending_target(7, ChartInterval::Day1, None, None);
         assert_eq!(pane.pending_interval(), None);
-        pane.set_pending_target(8, ChartInterval::Minute15, None);
+        pane.set_pending_target(8, ChartInterval::Minute15, None, None);
         assert_eq!(pane.pending_interval(), Some(ChartInterval::Minute15));
         assert!(!pane.reject(7));
         assert_eq!(pane.pending_interval(), Some(ChartInterval::Minute15));
@@ -350,7 +345,7 @@ mod tests {
         );
         assert_eq!(pane.pending_interval(), None);
         pane.request(9);
-        pane.set_pending_target(9, ChartInterval::Hour1, None);
+        pane.set_pending_target(9, ChartInterval::Hour1, None, None);
         assert!(pane.reject(9));
         assert_eq!(pane.pending_interval(), None);
     }
