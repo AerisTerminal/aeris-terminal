@@ -760,6 +760,36 @@ mod tests {
     }
 
     #[test]
+    fn legacy_broker_bindings_have_no_permission_to_reopen() {
+        let connection = Connection::open_in_memory().expect("in-memory database");
+        create_schema_at(&connection, 35);
+        connection
+            .execute_batch(
+                "INSERT INTO accounts(id,display_name,environment,currency,currency_scale)
+                 VALUES ('a','Demo','demo','USD',2);
+             INSERT INTO instruments(id,price_scale,quantity_scale,contract_json)
+                 VALUES ('i',2,0,'{}');
+             INSERT INTO orders(id,client_order_id,account_id,instrument_id,side,order_type,
+                 time_in_force,quantity_units,quantity_scale,status,submitted_unix_nanos,
+                 provenance_json,filled_units,filled_scale)
+                 VALUES ('o','ct-1','a','i','buy','market','ioc',1,0,'filled',1,'{}',1,0);
+             INSERT INTO broker_orders(order_id,broker_order_id,client_order_id,
+                 session_generation,updated_unix_nanos) VALUES ('o','1','ct-1',1,1);",
+            )
+            .expect("legacy broker order");
+        let mut store = TradingStore {
+            connection,
+            retention: TradingRetention::default(),
+        };
+        store.migrate(false).expect("migrate");
+        assert!(
+            !store
+                .deal_only_mirror(&OrderId::try_new("o").expect("id"))
+                .expect("binding")
+        );
+    }
+
+    #[test]
     fn migrations_are_contiguous_and_every_historical_version_reaches_head() {
         // The V24 table drop is not a chain entry: it lands through the gated finalize
         // (the "+ 1"), then the chain resumes at 24 and runs contiguously to head.
@@ -824,7 +854,7 @@ mod tests {
             retention: TradingRetention::default(),
         };
         store.migrate(false).expect("group schema");
-        assert_eq!(SCHEMA_VERSION, 35);
+        assert_eq!(SCHEMA_VERSION, 36);
         let version: u32 = store
             .connection
             .pragma_query_value(None, "user_version", |row| row.get(0))

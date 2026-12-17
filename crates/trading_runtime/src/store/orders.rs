@@ -339,6 +339,16 @@ impl TradingStore {
         transaction.commit().map_err(database_error)
     }
 
+    pub(crate) fn deal_only_mirror(&self, order_id: &OrderId) -> Result<bool, String> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM broker_orders WHERE order_id = ?1 AND deal_only = 1)",
+                [order_id.as_str()],
+                |row| row.get(0),
+            )
+            .map_err(database_error)
+    }
+
     /// Persists one broker order transition. `binding` records the broker order id the
     /// venue reported for it and `released` drops the bracket levels of entries that ended,
     /// both in the same transaction.
@@ -358,7 +368,7 @@ impl TradingStore {
              quantity_units = ?8, quantity_scale = ?9, filled_units = ?10, filled_scale = ?11,
              revision = ?12, updated_unix_nanos = ?13, terminal_unix_nanos = ?14,
              eligible_after_unix_nanos = ?15, triggered_unix_nanos = ?16,
-             expires_at_unix_nanos = ?17 WHERE id = ?18",
+             expires_at_unix_nanos = ?17, order_type = ?18 WHERE id = ?19",
                 params![
                     order.status.as_str(),
                     order.time_in_force.as_str(),
@@ -377,6 +387,7 @@ impl TradingStore {
                     order.eligible_after_unix_nanos,
                     order.triggered_unix_nanos,
                     order.expires_at_unix_nanos,
+                    order.order_type.as_str(),
                     order.id.as_str(),
                 ],
             )
@@ -400,7 +411,7 @@ pub(super) fn bind_broker_order(
     transaction
         .execute(
             "UPDATE broker_orders SET broker_order_id = ?1, session_generation = ?2,
-                updated_unix_nanos = ?3 WHERE order_id = ?4",
+                updated_unix_nanos = ?3, deal_only = 0 WHERE order_id = ?4",
             params![
                 broker_order_id,
                 sqlite_i64(order.provenance.session_generation)?,

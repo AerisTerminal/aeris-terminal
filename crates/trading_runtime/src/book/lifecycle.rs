@@ -351,10 +351,15 @@ fn broker_report_status_and_kind(
         BrokerOrderState::Filled => (OrderStatus::Filled, OrderEventKind::Filled),
         BrokerOrderState::Cancelled => (OrderStatus::Cancelled, OrderEventKind::Cancelled),
         BrokerOrderState::Expired => (OrderStatus::Expired, OrderEventKind::Expired),
+        BrokerOrderState::ModifyRejected if current_status == OrderStatus::PendingModify => {
+            (working, OrderEventKind::Rejected)
+        }
         BrokerOrderState::CancelRejected if current_status == OrderStatus::PendingCancel => {
             (working, OrderEventKind::Rejected)
         }
-        BrokerOrderState::CancelRejected => (current_status, OrderEventKind::Rejected),
+        BrokerOrderState::ModifyRejected | BrokerOrderState::CancelRejected => {
+            (current_status, OrderEventKind::Rejected)
+        }
         BrokerOrderState::Rejected if report_filled.units() > 0 => {
             (OrderStatus::Cancelled, OrderEventKind::Rejected)
         }
@@ -362,13 +367,46 @@ fn broker_report_status_and_kind(
     }
 }
 
-fn broker_report_changed(binding: bool, current: &Order, updated: &Order) -> bool {
-    binding
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum ReportBinding {
+    Existing,
+    New,
+    /// The stored order was inferred solely from executions; its terms are unknown.
+    DealOnly(OrderType),
+}
+
+fn broker_report_changed(binding: ReportBinding, current: &Order, updated: &Order) -> bool {
+    binding != ReportBinding::Existing
         || updated.status != current.status
         || updated.quantity != current.quantity
         || updated.filled_quantity != current.filled_quantity
         || updated.limit_price != current.limit_price
         || updated.stop_price != current.stop_price
+}
+
+/// Mirror terms come from the first order report, never from a single execution.
+pub(crate) fn apply_reported_terms(
+    order: &mut Order,
+    report: &BrokerOrder,
+    mirror: Option<OrderType>,
+) {
+    if let Some(order_type) = mirror {
+        order.order_type = order_type;
+        if order_type != OrderType::Market {
+            order.time_in_force = TimeInForce::GoodTillCancelled;
+        }
+    }
+    order.quantity = report.quantity;
+    // A first terms report may omit cumulative size. It cannot unfill an execution.
+    if mirror.is_none() || report.filled_quantity.units() >= order.filled_quantity.units() {
+        order.filled_quantity = report.filled_quantity;
+    }
+    if matches!(order.order_type, OrderType::Limit | OrderType::StopLimit) {
+        order.limit_price = report.limit_price.or(order.limit_price);
+    }
+    if matches!(order.order_type, OrderType::Stop | OrderType::StopLimit) {
+        order.stop_price = report.stop_price.or(order.stop_price);
+    }
 }
 
 /// Applies a broker report (or reconcile confirmation) only when a binding or fact changes.
@@ -377,43 +415,38 @@ pub(crate) fn broker_report(
     report: &BrokerOrder,
     state: BrokerOrderState,
     resolve_pending: bool,
-    binding: bool,
+    binding: ReportBinding,
     owner_unix_nanos: i64,
 ) -> Result<Option<(Order, OrderEventKind)>, LifecycleError> {
-    if !matches!(
-        current.status,
-        OrderStatus::Pending
-            | OrderStatus::Working
-            | OrderStatus::PartiallyFilled
-            | OrderStatus::PendingModify
-            | OrderStatus::PendingCancel
-    ) {
-        return Err(LifecycleError::InvalidTransition(current.status));
-    }
+    let mirror = match binding {
+        ReportBinding::DealOnly(kind) if current.status == OrderStatus::Filled => Some(kind),
+        ReportBinding::Existing | ReportBinding::New
+            if current.status.is_open() && current.status != OrderStatus::Inactive =>
+        {
+            None
+        }
+        _ => return Err(LifecycleError::InvalidTransition(current.status)),
+    };
+    let mut updated = current.clone();
+    apply_reported_terms(&mut updated, report, mirror);
     let (status, kind) = broker_report_status_and_kind(
         current.status,
-        report.filled_quantity,
+        updated.filled_quantity,
         state,
         resolve_pending,
     );
-    let mut updated = Order {
-        status,
-        quantity: report.quantity,
-        filled_quantity: report.filled_quantity,
-        ..current.clone()
-    };
+    // A refusal can echo the proposed terms. Only the matching pending request
+    // is answered, and it returns to the last confirmed terms.
     if matches!(
-        current.order_type,
-        aeris_trading::OrderType::Limit | aeris_trading::OrderType::StopLimit
+        state,
+        BrokerOrderState::ModifyRejected | BrokerOrderState::CancelRejected
     ) {
-        updated.limit_price = report.limit_price.or(current.limit_price);
+        if status == current.status {
+            return Ok(None);
+        }
+        return Ok(broker_refusal(current.clone(), owner_unix_nanos)?.map(|order| (order, kind)));
     }
-    if matches!(
-        current.order_type,
-        aeris_trading::OrderType::Stop | aeris_trading::OrderType::StopLimit
-    ) {
-        updated.stop_price = report.stop_price.or(current.stop_price);
-    }
+    updated.status = status;
     if status == OrderStatus::Filled {
         updated.filled_quantity = updated.quantity;
     }
@@ -421,9 +454,7 @@ pub(crate) fn broker_report(
         return Ok(None);
     }
     advance(&mut updated, owner_unix_nanos)?;
-    if !updated.status.is_open() {
-        updated.terminal_unix_nanos = Some(owner_unix_nanos);
-    }
+    updated.terminal_unix_nanos = (!updated.status.is_open()).then_some(owner_unix_nanos);
     Ok(Some((updated, kind)))
 }
 
@@ -767,7 +798,7 @@ mod tests {
             report,
             BrokerOrderState::Cancelled,
             false,
-            false,
+            ReportBinding::Existing,
             6,
         )
         .expect("cancel report")
@@ -782,7 +813,7 @@ mod tests {
                 report,
                 BrokerOrderState::Accepted,
                 false,
-                false,
+                ReportBinding::Existing,
                 7
             )
             .is_err()
@@ -807,7 +838,7 @@ mod tests {
             &report,
             BrokerOrderState::Accepted,
             false,
-            true,
+            ReportBinding::New,
             2,
         )
         .expect("report")
@@ -826,7 +857,7 @@ mod tests {
                 &report,
                 BrokerOrderState::Accepted,
                 false,
-                false,
+                ReportBinding::Existing,
                 3
             )
             .expect("replay")
@@ -839,7 +870,7 @@ mod tests {
                 &report,
                 BrokerOrderState::Accepted,
                 false,
-                false,
+                ReportBinding::Existing,
                 5
             )
             .expect("pending acceptance")
@@ -1037,7 +1068,7 @@ mod tests {
                     &report,
                     BrokerOrderState::Expired,
                     false,
-                    false,
+                    ReportBinding::Existing,
                     2
                 )
                 .expect("allowed report")
@@ -1060,7 +1091,7 @@ mod tests {
                     &report,
                     BrokerOrderState::Expired,
                     false,
-                    false,
+                    ReportBinding::Existing,
                     2
                 )
                 .is_err(),

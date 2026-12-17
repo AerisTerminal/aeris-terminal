@@ -37,11 +37,9 @@ fn refusal(outcome: &RithmicRequestOutcome) -> Option<String> {
 fn state_reason(state: BrokerOrderState, texts: [Option<&String>; 2]) -> Option<String> {
     if !matches!(
         state,
-        BrokerOrderState::Rejected
-            | BrokerOrderState::CancelRejected
-            | BrokerOrderState::Cancelled
-            | BrokerOrderState::Expired
-    ) {
+        BrokerOrderState::Cancelled | BrokerOrderState::Expired
+    ) && !is_refusal(state)
+    {
         return None;
     }
     texts
@@ -55,7 +53,9 @@ fn state_reason(state: BrokerOrderState, texts: [Option<&String>; 2]) -> Option<
 const fn is_refusal(state: BrokerOrderState) -> bool {
     matches!(
         state,
-        BrokerOrderState::Rejected | BrokerOrderState::CancelRejected
+        BrokerOrderState::Rejected
+            | BrokerOrderState::ModifyRejected
+            | BrokerOrderState::CancelRejected
     )
 }
 

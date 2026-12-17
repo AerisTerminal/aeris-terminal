@@ -585,6 +585,43 @@ fn bounded_inbox_blocks_reader_then_applies_every_event_in_order() {
 }
 
 #[test]
+fn refused_amendment_restores_confirmed_terms_but_cannot_clear_a_later_cancel() {
+    let (directory, service, receiver) = setup("modify-rejected");
+    let pending = service
+        .place_order_caller_priced(limit_request("amend", 9_000))
+        .expect("place");
+    assert!(matches!(receiver.recv(), Ok(VenueRequest::Place(_))));
+    let inbox = service.broker_venue_inbox();
+    let mut terms = report(&pending, "501", 0);
+    inbox
+        .push(venue(
+            1,
+            order_update(terms.clone(), BrokerOrderState::Accepted),
+        ))
+        .expect("accepted");
+    let id = &pending.client_order_id;
+    assert_eq!(order_status(&service, id), OrderStatus::Working);
+    let amendment = request_broker_amendment(&service, &receiver, &pending);
+    terms.limit_price = Some(point(9_025, 2));
+    inbox
+        .push(venue(
+            1,
+            order_update(terms.clone(), BrokerOrderState::CancelRejected),
+        ))
+        .expect("unrelated cancel refusal");
+    assert_eq!(order_status(&service, id), OrderStatus::PendingModify);
+    let refusal = venue(1, order_update(terms, BrokerOrderState::ModifyRejected));
+    inbox.push(refusal.clone()).expect("refused");
+    let restored = service.snapshot().expect("snapshot").orders.remove(0);
+    assert_eq!(restored.status, OrderStatus::Working);
+    assert_eq!(restored.limit_price, pending.limit_price);
+    assert_pending_cancel(&service, &receiver, &restored, &amendment);
+    inbox.push(refusal).expect("late duplicate");
+    assert_eq!(order_status(&service, id), OrderStatus::PendingCancel);
+    assert_broker_orders_survive_restart(&directory, &service);
+}
+
+#[test]
 fn pending_requests_survive_acceptance_and_replacements_apply_the_brokers_prices() {
     let (_directory, service, receiver) = setup("venue-lifecycle");
     let pending = service
@@ -874,6 +911,84 @@ fn assert_broker_cancel_detail(service: &TradingService, ended: &Order, explanat
             && explanation.starts_with(detail),
         "an over-long explanation is cut on a character boundary"
     );
+}
+
+#[test]
+fn working_snapshot_corrects_only_the_unconfirmed_deal_mirror() {
+    let (directory, service, _receiver) = setup("deal-before-terms");
+    let inbox = service.broker_venue_inbox();
+    inbox
+        .push(venue(1, VenueUpdate::Fill(fill("d1", "501", 1))))
+        .expect("first deal");
+    let mirror = service.snapshot().expect("snapshot").orders.remove(0);
+    let open = BrokerOrder {
+        quantity: point(5, 0),
+        limit_price: Some(point(9_000, 2)),
+        client_order_id: None,
+        ..report(&mirror, "501", 1)
+    };
+    service.shutdown_for_test("shutdown");
+    let service = start_service(&directory);
+    let (generation, _receiver) = service
+        .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
+        .expect("reattach");
+    let inbox = service.broker_venue_inbox();
+    let snapshot = venue(
+        generation,
+        VenueUpdate::Snapshot(VenueSnapshot {
+            orders: vec![open.clone()],
+            positions: vec![position(1)],
+        }),
+    );
+    inbox.push(snapshot.clone()).expect("reconcile");
+    let after = service.snapshot().expect("snapshot");
+    assert_eq!(after.orders.len(), 1);
+    let order = &after.orders[0];
+    assert_eq!(order.id, mirror.id);
+    assert_eq!(order.status, OrderStatus::PartiallyFilled);
+    assert_eq!(order.terminal_unix_nanos, None);
+    assert_eq!(
+        (order.quantity, order.filled_quantity),
+        (point(5, 0), point(1, 0))
+    );
+    assert_eq!(order.order_type, OrderType::Limit);
+    assert_eq!(order.limit_price, open.limit_price);
+    assert_eq!(order.time_in_force, TimeInForce::GoodTillCancelled);
+    inbox.push(snapshot).expect("repeat reconcile");
+    assert_eq!(service.snapshot().expect("replayed").orders, after.orders);
+    assert_broker_orders_survive_restart(&directory, &service);
+}
+
+#[test]
+fn a_confirmed_terminal_deal_cannot_be_reopened_by_a_stale_partial_fill() {
+    let (directory, service, _receiver) = setup("deal-terminal");
+    let inbox = service.broker_venue_inbox();
+    inbox
+        .push(venue(1, VenueUpdate::Fill(fill("d1", "501", 1))))
+        .expect("deal");
+    let mirror = service.snapshot().expect("snapshot").orders.remove(0);
+    // An exchange can confirm completion without repeating a price type or cumulative size.
+    let terminal = BrokerOrder {
+        kind: BrokerOrderKind::Other,
+        ..report(&mirror, "501", 0)
+    };
+    inbox
+        .push(venue(1, order_update(terminal, BrokerOrderState::Filled)))
+        .expect("filled");
+    let mut terms = report(&mirror, "501", 1);
+    terms.limit_price = Some(point(9_000, 2));
+    terms.quantity = point(5, 0);
+    inbox
+        .push(venue(
+            1,
+            order_update(terms, BrokerOrderState::PartiallyFilled),
+        ))
+        .expect("stale partial");
+    assert_eq!(
+        order_status(&service, &mirror.client_order_id),
+        OrderStatus::Filled
+    );
+    assert_broker_orders_survive_restart(&directory, &service);
 }
 
 #[test]
@@ -2192,6 +2307,68 @@ fn a_refused_exit_is_reported_to_the_user() {
             .contains("refused")
     );
     assert_eq!(service.status().expect("status").venue_error, None);
+}
+
+#[test]
+fn inexact_deal_blocks_entry_and_floors_replay_but_allows_cancel_and_flatten() {
+    let (directory, service, receiver) = setup("inexact-deal");
+    let pending = service
+        .place_order_caller_priced(limit_request("cancel-me", 9_000))
+        .expect("place");
+    assert!(matches!(receiver.recv(), Ok(VenueRequest::Place(_))));
+    let inbox = service.broker_venue_inbox();
+    inbox
+        .push(venue(
+            1,
+            order_update(report(&pending, "501", 0), BrokerOrderState::Accepted),
+        ))
+        .expect("accepted");
+    let deal = BrokerFill {
+        price: point(90_001, 3),
+        executed_unix_nanos: 500,
+        ..fill("bad-price", "502", 1)
+    };
+    inbox
+        .push(venue(1, VenueUpdate::Fill(deal.clone())))
+        .expect("fill");
+    assert!(service.status().expect("status").venue_error.is_some());
+    let blocked = service
+        .place_order_caller_priced(request("blocked"))
+        .expect_err("blocked");
+    assert!(blocked.contains("blocked"), "{blocked}");
+    service
+        .cancel_order(pending.client_order_id)
+        .expect("cancel");
+    service
+        .flatten(crate::FlattenScope {
+            account: Some(broker().id),
+            instrument: None,
+        })
+        .expect("flatten");
+    service.shutdown_for_test("shutdown");
+    let restarted = start_service(&directory);
+    let (generation, receiver) = restarted
+        .attach_broker_venue(crate::tests::VENUE_CAPABILITIES)
+        .expect("reattach");
+    assert!(matches!(
+        sent(&receiver).as_slice(),
+        [VenueRequest::Reconcile {
+            deals_since_unix_nanos: Some(500),
+            ..
+        }]
+    ));
+    restarted
+        .broker_venue_inbox()
+        .push(venue(generation, VenueUpdate::Fill(deal)))
+        .expect("replay");
+    crate::tests::settle_reconcile(&restarted, generation, BROKER_ACCOUNT);
+    assert!(
+        restarted
+            .place_order_caller_priced(request("after-replay"))
+            .expect_err("replay still failed")
+            .contains("blocked")
+    );
+    restarted.shutdown_for_test("shutdown");
 }
 
 #[test]

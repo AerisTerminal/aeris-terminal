@@ -4,6 +4,7 @@
 
 use super::FillMemoryUpdate;
 use crate::BracketStrategyTemplate;
+use crate::book::lifecycle::ReportBinding;
 use crate::core::ledger::{CostBasis, TradeCycle};
 use crate::venue::{VenueEvent, VenueRequest, VenueUpdate};
 use crate::{
@@ -769,9 +770,21 @@ impl TradingCore {
                 UnaccountedCause::InstrumentNotRegistered,
             );
         }
-        let update = self
-            .owner_scaled(&account_id, &event.update)
-            .map_err(|error| error.to_string())?;
+        let update = match self.owner_scaled(&account_id, &event.update) {
+            Ok(update) => update,
+            Err(error) => {
+                let message = error.to_string();
+                if let VenueUpdate::Fill(fill) = &event.update {
+                    self.record_unresolved_contract(
+                        &account_id,
+                        &fill.instrument_id,
+                        Some(fill.executed_unix_nanos),
+                        UnaccountedCause::FillNotApplied(message.clone()),
+                    )?;
+                }
+                return Err(message);
+            }
+        };
         self.apply_account_update(account_id, &update, event.observed_unix_nanos, generation)
     }
     fn apply_account_update(
@@ -1202,27 +1215,16 @@ impl TradingCore {
             .map_err(|error| error.to_string())
     }
 
-    fn apply_reported_terms(
-        order: &mut Order,
-        report: &BrokerOrder,
-        order_type: OrderType,
-    ) -> Result<(), aeris_trading::TradingValidationError> {
-        order.order_type = order_type;
-        if order_type != OrderType::Market {
-            order.time_in_force = TimeInForce::GoodTillCancelled;
+    fn reported_order_type(kind: BrokerOrderKind) -> Option<OrderType> {
+        match kind {
+            BrokerOrderKind::Market => Some(OrderType::Market),
+            BrokerOrderKind::Limit => Some(OrderType::Limit),
+            BrokerOrderKind::Stop => Some(OrderType::Stop),
+            BrokerOrderKind::StopLimit => Some(OrderType::StopLimit),
+            BrokerOrderKind::Other => None,
         }
-        if matches!(order_type, OrderType::Limit | OrderType::StopLimit) {
-            order.limit_price = report.limit_price;
-        }
-        if matches!(order_type, OrderType::Stop | OrderType::StopLimit) {
-            order.stop_price = report.stop_price;
-        }
-        order.filled_quantity = report.filled_quantity;
-        if report.filled_quantity.units() > 0 {
-            order.status = OrderStatus::PartiallyFilled;
-        }
-        order.validate()
     }
+
     /// Mirrors a working broker order Aeris did not place when the venue first reports it,
     /// so it can be seen, cancelled and matched to its deals. An order of a kind Aeris does
     /// not place stays unmirrored until a deal arrives. Returns the mirrored order's id.
@@ -1231,12 +1233,8 @@ impl TradingCore {
         account_id: &TradingAccountId,
         report: &BrokerOrder,
     ) -> Result<Option<OrderId>, String> {
-        let order_type = match report.kind {
-            BrokerOrderKind::Market => OrderType::Market,
-            BrokerOrderKind::Limit => OrderType::Limit,
-            BrokerOrderKind::Stop => OrderType::Stop,
-            BrokerOrderKind::StopLimit => OrderType::StopLimit,
-            BrokerOrderKind::Other => return Ok(None),
+        let Some(order_type) = Self::reported_order_type(report.kind) else {
+            return Ok(None);
         };
         let instrument = self
             .state
@@ -1261,7 +1259,11 @@ impl TradingCore {
             sequence,
             &provenance,
         )?;
-        Self::apply_reported_terms(&mut order, report, order_type).map_err(|e| e.to_string())?;
+        crate::book::lifecycle::apply_reported_terms(&mut order, report, Some(order_type));
+        if order.filled_quantity.units() > 0 {
+            order.status = OrderStatus::PartiallyFilled;
+        }
+        order.validate().map_err(|e| e.to_string())?;
         let event = Self::broker_event(
             &order,
             sequence,
@@ -1568,6 +1570,46 @@ impl TradingCore {
             .cloned()
     }
 
+    fn report_binding(
+        &self,
+        current: &Order,
+        report: &BrokerOrder,
+        state: BrokerOrderState,
+    ) -> Result<Option<ReportBinding>, String> {
+        if current.status.is_open() {
+            return Ok(Some(if self.broker_order_id(&current.id).is_none() {
+                ReportBinding::New
+            } else {
+                ReportBinding::Existing
+            }));
+        }
+        // A deal alone cannot tell us how much remains. Only the first authoritative
+        // report for that very binding can replace its provisional terminal state.
+        if current.status != OrderStatus::Filled || !self.store.deal_only_mirror(&current.id)? {
+            return Ok(None);
+        }
+        if current.instrument_id != report.instrument_id
+            || current.side != report.side
+            || report.quantity.units() < current.filled_quantity.units()
+            || report.filled_quantity.units() < 0
+        {
+            return Err("broker order report conflicts with its recorded deals".into());
+        }
+        // A terminal confirmation still seals the binding even when the venue
+        // omitted its price type. Never infer a type for a working order.
+        let kind = Self::reported_order_type(report.kind).or_else(|| {
+            matches!(
+                state,
+                BrokerOrderState::Filled
+                    | BrokerOrderState::Cancelled
+                    | BrokerOrderState::Expired
+                    | BrokerOrderState::Rejected
+            )
+            .then_some(current.order_type)
+        });
+        Ok(kind.map(ReportBinding::DealOnly))
+    }
+
     /// Applies one broker order report; a working order Aeris has not seen is mirrored.
     /// `resolve_pending` (a reconcile) treats an unanswered modify or cancel as settled by
     /// the broker's current state.
@@ -1590,14 +1632,9 @@ impl TradingCore {
             }
             return Ok(());
         };
-        let binding = self
-            .state
-            .orders
-            .broker_owner(&report.broker_order_id)
-            .is_none();
-        if !current.status.is_open() {
+        let Some(binding) = self.report_binding(&current, report, state)? else {
             return Ok(());
-        }
+        };
         if report.quantity.scale() != current.quantity.scale()
             || report.filled_quantity.scale() != current.quantity.scale()
         {
@@ -1633,7 +1670,7 @@ impl TradingCore {
             kind,
             detail,
             requested,
-            binding.then_some(report.broker_order_id.as_str()),
+            (binding != ReportBinding::Existing).then_some(report.broker_order_id.as_str()),
         )
     }
 
@@ -1883,6 +1920,7 @@ fn broker_report_detail(state: BrokerOrderState) -> &'static str {
         BrokerOrderState::Filled => "filled",
         BrokerOrderState::Cancelled => "cancelled",
         BrokerOrderState::Expired => "expired",
+        BrokerOrderState::ModifyRejected => "modification rejected",
         BrokerOrderState::CancelRejected => "cancel rejected",
         BrokerOrderState::Rejected => "rejected",
     }

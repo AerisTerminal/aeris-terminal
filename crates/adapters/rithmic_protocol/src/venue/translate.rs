@@ -190,9 +190,8 @@ pub(super) fn order_state(notification: &RithmicOrderNotification) -> Option<Bro
             Some(BrokerOrderState::Accepted)
         }
         RithmicOrderNotifyType::Modified => Some(BrokerOrderState::Replaced),
-        RithmicOrderNotifyType::ModificationFailed | RithmicOrderNotifyType::CancellationFailed => {
-            Some(BrokerOrderState::CancelRejected)
-        }
+        RithmicOrderNotifyType::ModificationFailed => Some(BrokerOrderState::ModifyRejected),
+        RithmicOrderNotifyType::CancellationFailed => Some(BrokerOrderState::CancelRejected),
         RithmicOrderNotifyType::Complete => Some(completed(notification)),
         _ => None,
     }
@@ -235,9 +234,8 @@ pub(super) fn exchange_state(
         }
         RithmicExchangeNotifyType::Fill => Some(BrokerOrderState::PartiallyFilled),
         RithmicExchangeNotifyType::Reject => Some(BrokerOrderState::Rejected),
-        RithmicExchangeNotifyType::NotModified | RithmicExchangeNotifyType::NotCancelled => {
-            Some(BrokerOrderState::CancelRejected)
-        }
+        RithmicExchangeNotifyType::NotModified => Some(BrokerOrderState::ModifyRejected),
+        RithmicExchangeNotifyType::NotCancelled => Some(BrokerOrderState::CancelRejected),
         _ => None,
     }
 }
@@ -431,6 +429,23 @@ mod tests {
             })
             .is_none()
         );
+    }
+
+    #[test]
+    fn amendment_refusals_are_distinct_from_cancel_refusals() {
+        let order = order_state(&RithmicOrderNotification {
+            notify_type: RithmicOrderNotifyType::ModificationFailed,
+            order: details(),
+            completion_reason: None,
+        });
+        let exchange = exchange_state(&RithmicExchangeOrderNotification {
+            notify_type: RithmicExchangeNotifyType::NotModified,
+            order: details(),
+            report_type: None,
+            fill: None,
+        });
+        assert_eq!(order, exchange);
+        assert_eq!(order, Some(BrokerOrderState::ModifyRejected));
     }
 
     #[test]

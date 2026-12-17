@@ -167,7 +167,7 @@ impl TradingStore {
             transaction
                 .execute(
                     "INSERT INTO broker_orders(order_id, broker_order_id, client_order_id,
-                        session_generation, updated_unix_nanos) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        session_generation, updated_unix_nanos, deal_only) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
                     params![
                         mirror.id.as_str(),
                         broker_order_id,

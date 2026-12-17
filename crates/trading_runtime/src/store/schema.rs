@@ -1,6 +1,6 @@
 use super::*;
 
-pub const SCHEMA_VERSION: u32 = 35;
+pub const SCHEMA_VERSION: u32 = 36;
 pub(super) const INITIAL_SCHEMA: &str = "CREATE TABLE metadata (
      key TEXT PRIMARY KEY,
      value INTEGER NOT NULL
@@ -476,6 +476,12 @@ pub(super) const MIGRATION_V26: &str = "
      PRIMARY KEY (account_id, at_unix_nanos, resolution)
  ) STRICT;";
 
+/// Only a newly observed, deal-only mirror has provisional terms. Legacy terminal
+/// rows cannot be distinguished safely and never acquire this permission.
+pub(super) const MIGRATION_V36: &str = "
+ ALTER TABLE broker_orders ADD COLUMN deal_only INTEGER NOT NULL DEFAULT 0
+     CHECK (deal_only IN (0, 1));";
+
 pub(super) struct Migration {
     pub(super) from: u32,
     pub(super) to: u32,
@@ -654,6 +660,11 @@ pub(super) const MIGRATIONS: &[Migration] = &[
         from: 34,
         to: 35,
         sql: MIGRATION_V35,
+    },
+    Migration {
+        from: 35,
+        to: 36,
+        sql: MIGRATION_V36,
     },
 ];
 

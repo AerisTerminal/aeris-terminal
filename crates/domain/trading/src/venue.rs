@@ -355,6 +355,7 @@ pub enum BrokerOrderState {
     PartiallyFilled,
     Filled,
     Cancelled,
+    ModifyRejected,
     CancelRejected,
     Expired,
     Rejected,
