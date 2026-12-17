@@ -24,8 +24,6 @@ const MAXIMUM_CACHED_SEARCHES: usize = 128;
 const MAXIMUM_CACHED_INSTRUMENTS: usize = 128;
 /// Product listing stays immediately servable for 24 hours.
 pub const LISTING_MAX_AGE_SECS: u64 = 24 * 60 * 60;
-/// Background listing refresh runs once the cached listing is older than 6 hours.
-pub const LISTING_REFRESH_AGE_SECS: u64 = 6 * 60 * 60;
 /// Search results stay immediately servable for 12 hours when their selectable
 /// contracts also have cached reference metadata.
 pub const SEARCH_MAX_AGE_SECS: u64 = 12 * 60 * 60;
@@ -129,9 +127,8 @@ impl RithmicCatalogCache {
     }
 
     /// Returns the fresh disk product listing if available, or the built-in
-    /// core CME/CBOT/NYMEX/COMEX futures seed so even a brand-new cold install
-    /// populates the symbol menu in `< 1 ms` while `RequestProductCodes` warms
-    /// the full catalog in the background.
+    /// core CME/CBOT/NYMEX/COMEX futures seed, without taking the ticker's
+    /// catalog command slot away from foreground symbol searches.
     #[must_use]
     pub fn products_or_core_seed(&self, now_unix_secs: u64) -> Vec<CachedProduct> {
         if let Some(products) = self.fresh_products(now_unix_secs) {
@@ -192,14 +189,6 @@ impl RithmicCatalogCache {
             .take(maximum_results)
             .map(|(_, _, product)| product)
             .collect()
-    }
-
-    /// True when the product listing is missing or older than [`LISTING_REFRESH_AGE_SECS`].
-    #[must_use]
-    pub fn needs_listing_refresh(&self, now_unix_secs: u64) -> bool {
-        self.document.products.is_empty()
-            || now_unix_secs.saturating_sub(self.document.listing_updated_at_unix_secs)
-                >= LISTING_REFRESH_AGE_SECS
     }
 
     /// Stores the unfiltered product listing and persists atomically.
@@ -533,7 +522,6 @@ mod tests {
         }
         let now = 1_800_000_000;
         let mut cache = RithmicCatalogCache::with_path(Some(path.clone()));
-        assert!(cache.needs_listing_refresh(now));
 
         cache.store_products(
             vec![CachedProduct {
@@ -551,8 +539,6 @@ mod tests {
 
         let reloaded = RithmicCatalogCache::with_path(Some(path));
         assert_eq!(reloaded.fresh_products(now).map(<[_]>::len), Some(1));
-        assert!(!reloaded.needs_listing_refresh(now + 60));
-        assert!(reloaded.needs_listing_refresh(now + LISTING_REFRESH_AGE_SECS));
         assert!(
             reloaded
                 .fresh_products(now + LISTING_MAX_AGE_SECS + 1)
