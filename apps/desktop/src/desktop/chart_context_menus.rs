@@ -1070,7 +1070,7 @@ fn chart_settings_panel(
                 .size_full()
                 .flex()
                 .flex_col()
-                .child(chart_settings_title_bar(terminal, bounds.origin, theme))
+                .child(chart_settings_title_bar(terminal, bounds, theme))
                 .child(div().flex_1().min_h_0().child(chart_settings_panel_body(
                     terminal, menu, content, view, theme,
                 ))),
@@ -1080,7 +1080,7 @@ fn chart_settings_panel(
 /// Title bar of the settings panel. Dragging it moves the panel anywhere in the window.
 fn chart_settings_title_bar(
     terminal: &Entity<TerminalApp>,
-    origin: gpui::Point<Pixels>,
+    bounds: Bounds<Pixels>,
     theme: &AerisTheme,
 ) -> impl IntoElement {
     let colors = theme.colors;
@@ -1101,7 +1101,7 @@ fn chart_settings_title_bar(
         .cursor(FLOATING_PANEL_MOVE_CURSOR)
         .on_mouse_down(MouseButton::Left, move |event, _, cx| {
             grab_terminal.update(cx, |terminal, _| {
-                terminal.begin_chart_settings_move(event.position, origin);
+                terminal.begin_chart_settings_move(event.position, bounds.origin);
             });
         })
         .on_drag(ChartSettingsMoveDrag, |drag, _, _, cx| {
@@ -1125,7 +1125,10 @@ fn chart_settings_title_bar(
                         .child(tr!(chart_menu::CHART_SETTINGS)),
                 ),
         )
-        .child(floating_panel_drag_grip(theme))
+        .when(
+            bounds.size.width >= px(640.0 - 2.0 * OVERLAY_EDGE_MARGIN),
+            |bar| bar.child(floating_panel_drag_grip(theme)),
+        )
         .child(close_button("chart_settings_close", theme, move |_, cx| {
             close_terminal.update(cx, |terminal, terminal_cx| {
                 terminal.close_chart_settings_menu(terminal_cx);
@@ -1134,27 +1137,47 @@ fn chart_settings_title_bar(
 }
 
 /// The three-dot grip centered in a floating panel's title bar, the sign that it moves.
-pub(super) fn floating_panel_drag_grip(theme: &AerisTheme) -> Div {
+pub(super) fn floating_panel_drag_grip(theme: &AerisTheme) -> impl IntoElement {
+    let colors = theme.colors;
     let mut grip = div()
+        .id("floating_panel_grip")
+        .debug_selector(|| "floating_panel_grip".into())
         .absolute()
         .left(relative(0.5))
         .top(relative(0.5))
-        .ml(design_rems(-21.0))
-        .mt(design_rems(-9.0))
-        .w(design_rems(42.0))
-        .h(design_rems(18.0))
+        .ml(design_rems(-20.0))
+        .mt(design_rems(-10.0))
+        .w(design_rems(40.0))
+        .h(design_rems(20.0))
         .flex()
         .items_center()
         .justify_center()
         .gap_1()
-        .rounded(px(f32::from(RadiusToken::Df.logical_pixels())))
-        .bg(gpui_color(theme.colors.surface_secondary));
+        .rounded(px(f32::from(RadiusToken::Full.logical_pixels())))
+        .border(platform_border_width(theme))
+        .border_color(gpui_color(colors.border_secondary))
+        .bg(gpui_color(colors.surface_secondary))
+        .cursor(FLOATING_PANEL_MOVE_CURSOR)
+        .hover(move |style| {
+            style
+                .bg(gpui_color(colors.hover_bg_secondary))
+                .border_color(gpui_color(colors.border_secondary_hover))
+        })
+        .active(move |style| {
+            style
+                .cursor(if cfg!(target_os = "windows") {
+                    FLOATING_PANEL_MOVE_CURSOR
+                } else {
+                    gpui::CursorStyle::ClosedHand
+                })
+                .bg(gpui_color(colors.active_bg_secondary))
+        });
     for _ in 0..3 {
         grip = grip.child(
             div()
-                .size(design_rems(3.0))
+                .size(design_rems(4.0))
                 .rounded_full()
-                .bg(gpui_color(theme.colors.text_tertiary)),
+                .bg(gpui_color(colors.text_dim)),
         );
     }
     grip

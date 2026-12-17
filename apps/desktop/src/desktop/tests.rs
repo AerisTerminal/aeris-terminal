@@ -3915,6 +3915,41 @@ mod timeframe_input {
     }
 
     #[gpui::test]
+    fn chart_settings_grip_moves_the_panel_and_hides_on_small_screens(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (terminal, cx) = terminal_harness(cx);
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        let surface = cx.read(|cx| terminal.read(cx).active_surface());
+        publish_snapshot(&surface, cx);
+        let menu = pane_context_menu(&terminal, &surface, cx);
+        update_terminal(&terminal, cx, |terminal, window, cx| {
+            terminal.finish_chart_context_menu(menu, ChartContextAction::Settings, window, cx);
+        });
+        cx.run_until_parked();
+        let grip = cx.debug_bounds("floating_panel_grip").expect("drag grip");
+        assert_eq!(grip.size, gpui::size(px(40.0), px(20.0)));
+        let hit = grip.center();
+        let end = gpui::point(hit.x + px(60.0), hit.y);
+        let button = gpui::MouseButton::Left;
+        let modifiers = gpui::Modifiers::none();
+        cx.simulate_mouse_move(hit, None, modifiers);
+        cx.simulate_mouse_down(hit, button, modifiers);
+        cx.simulate_mouse_move(gpui::point(hit.x + px(8.0), hit.y), Some(button), modifiers);
+        cx.simulate_mouse_move(end, Some(button), modifiers);
+        cx.simulate_mouse_up(end, button, modifiers);
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("floating_panel_grip")
+                .expect("moved grip")
+                .center(),
+            end
+        );
+        cx.simulate_resize(gpui::size(px(600.0), px(800.0)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("floating_panel_grip").is_none());
+    }
+
+    #[gpui::test]
     fn chart_settings_align_color_and_choice_pills_and_open_the_picker(cx: &mut TestAppContext) {
         use crate::desktop::{ChartColorSetting, ChartSettingsSection};
 
