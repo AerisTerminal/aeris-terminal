@@ -612,7 +612,7 @@ mod tests {
         assert_rgb8_entries(&[
             (light.surface_primary, [255, 255, 255]),
             (light.surface_secondary, [0xf5; 3]),
-            (light.bg_page_body, [0xe7; 3]),
+            (light.bg_page_body, [0xfa; 3]),
             (light.border_primary, [0xc3, 0xc3, 0xc3]),
             (light.border_primary_hover, [0x9b, 0x9b, 0x9b]),
             (light.border_secondary, [0xc3, 0xc3, 0xc3]),

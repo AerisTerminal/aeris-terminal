@@ -25,7 +25,7 @@ tokens outside this block.
   /* Surfaces */
   --surface-primary: #ffffff;
   --surface-secondary: #f5f5f5;
-  --bg-page-body: #e7e7e7;
+  --bg-page-body: #fafafa;
   --overlay: transparent;
   --page-background: var(--bg-page-body);
 
@@ -427,7 +427,7 @@ footprint tokens):
 |---|---|---|---|
 | `--surface-primary` | `#ffffff` | `#141414` | Primary cards, inner tiles inside secondary cards. |
 | `--surface-secondary` | `#f5f5f5` | `#2e2e2e` | Raised cards, sidebars, panels, dialogs, popovers, menus, inputs, secondary buttons. |
-| `--bg-page-body` | `#e7e7e7` | `#232323` | Base page color. |
+| `--bg-page-body` | `#fafafa` | `#232323` | Base page color. |
 | `--page-background` | `var(--bg-page-body)` | `var(--bg-page-body)` | Page canvas visible between panels and behind components. |
 | `--overlay` | `transparent` | `#00000099` | Dark overlay. |
 
