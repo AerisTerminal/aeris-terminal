@@ -81,7 +81,7 @@ impl BinanceOrderBookSync {
     /// Returns true once synchronized with a REST snapshot and live deltas.
     #[must_use]
     pub const fn is_synced(&self) -> bool {
-        self.book.is_synced() && self.last_update_id.is_some()
+        self.book.is_synced() && self.last_update_id.is_some() && !self.awaiting_first_bridge
     }
 
     /// Resets the synchronizer, clearing the local book and buffered deltas.
@@ -572,7 +572,7 @@ mod tests {
         // REST snapshot returns a newer lastUpdateId (125) that falls inside the next WS batch.
         sync.apply_rest_snapshot(&leading_snapshot())
             .expect("apply_rest_snapshot should succeed");
-        assert!(sync.is_synced());
+        assert!(!sync.is_synced(), "REST alone cannot bridge the socket");
 
         // Still-older in-flight WS frame (u=120 < 125) is dropped cleanly.
         let older = BinanceDepthUpdate {
@@ -585,6 +585,7 @@ mod tests {
             asks: vec![],
         };
         assert_eq!(sync.on_ws_delta(older), BookSyncOutcome::Updated);
+        assert!(!sync.is_synced());
 
         // Bridging WS batch has U=121 <= 125 <= u=130 with pu=120 (< 125).
         let bridge = BinanceDepthUpdate {
@@ -601,6 +602,7 @@ mod tests {
             asks: vec![],
         };
         assert_eq!(sync.on_ws_delta(bridge), BookSyncOutcome::Updated);
+        assert!(sync.is_synced());
         assert_eq!(
             sync.local_book().best_bid(),
             Some((5_000_000_000_000, 350_000_000))

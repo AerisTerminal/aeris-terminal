@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::Receiver,
+        mpsc::{self, Receiver, SyncSender},
     },
     time::{Duration, Instant},
 };
@@ -14,9 +14,11 @@ use std::{
 use aeris_binance_market_adapter::{
     BINANCE_FUTURES_MARKET_WS_URL, BINANCE_FUTURES_PUBLIC_WS_URL, BINANCE_SPOT_WS_URL,
     BinanceHttpClient, BinanceHttpConfig, BinanceMarketKind, BinanceOrderBookSync, BinanceWsEvent,
-    binance_interval_for_period, book::BookSyncOutcome, build_subscribe, build_unsubscribe,
-    decode_agg_trade_raw, decode_book_ticker_raw, decode_depth_update, decode_force_order,
-    decode_live_candle, parse_provider_symbol, parse_ws_frame,
+    binance_interval_for_period,
+    book::{BinanceDepthSnapshot, BookSyncOutcome},
+    build_subscribe, build_unsubscribe, decode_agg_trade_raw, decode_book_ticker_raw,
+    decode_depth_update, decode_force_order, decode_live_candle, parse_provider_symbol,
+    parse_ws_frame,
 };
 use aeris_crypto_common::{CryptoError, CryptoResult, LiquidationLedger, TradeDedupRing};
 use aeris_market_data::BarPeriod;
@@ -52,6 +54,7 @@ const PROVIDER_WORKER_NAME: &str = "aeris-binance-provider";
 const PING_INTERVAL: Duration = Duration::from_secs(20);
 const SILENCE_TIMEOUT: Duration = Duration::from_secs(45);
 const RESYNC_COOLDOWN: Duration = Duration::from_secs(2);
+const MAXIMUM_RECENT_DEPTH_REPAIRS: usize = 128;
 
 pub(crate) const BINANCE_PRESENTATION: ProviderPresentationDescriptor =
     ProviderPresentationDescriptor {
@@ -281,8 +284,7 @@ struct SegmentSocket {
     socket: Option<MarketSocket>,
     active_streams: BTreeSet<String>,
     last_activity: Instant,
-    books: BTreeMap<String, BinanceOrderBookSync>,
-    last_resync: BTreeMap<String, Instant>,
+    books: BTreeMap<String, LiveBook>,
     trade_dedup: BTreeMap<String, TradeDedupRing<u64>>,
     req_id: u64,
 }
@@ -297,7 +299,6 @@ impl SegmentSocket {
             active_streams: BTreeSet::new(),
             last_activity: Instant::now(),
             books: BTreeMap::new(),
-            last_resync: BTreeMap::new(),
             trade_dedup: BTreeMap::new(),
             req_id: 1,
         }
@@ -309,7 +310,6 @@ impl SegmentSocket {
         }
         self.active_streams.clear();
         self.books.clear();
-        self.last_resync.clear();
         self.trade_dedup.clear();
     }
 
@@ -438,6 +438,57 @@ fn find_instrument<'a>(
     list.iter().find(|item| item.provider_symbol == expected)
 }
 
+struct LiveBook {
+    sync: BinanceOrderBookSync,
+    exchange_ms: i64,
+}
+
+type DepthKey = (BinanceMarketKind, String);
+
+struct DepthRequest {
+    key: DepthKey,
+    generation: u64,
+}
+
+type DepthReply = (DepthRequest, Option<BinanceDepthSnapshot>);
+
+/// One outstanding request across socket generations. A socket never waits for REST.
+struct DepthRepairs {
+    requests: SyncSender<DepthRequest>,
+    replies: Receiver<DepthReply>,
+    recent: BTreeMap<DepthKey, Instant>,
+    pending: bool,
+}
+
+impl DepthRepairs {
+    fn request(&mut self, key: DepthKey, generation: u64, now: Instant) {
+        if self.pending {
+            return;
+        }
+        self.recent
+            .retain(|_, at| now.saturating_duration_since(*at) < RESYNC_COOLDOWN);
+        if self.recent.len() < MAXIMUM_RECENT_DEPTH_REPAIRS
+            && !self.recent.contains_key(&key)
+            && self
+                .requests
+                .try_send(DepthRequest {
+                    key: key.clone(),
+                    generation,
+                })
+                .is_ok()
+        {
+            self.recent.insert(key, now);
+            self.pending = true;
+        }
+    }
+
+    fn take_reply(&mut self) -> Option<DepthReply> {
+        let reply = self.replies.try_recv().ok()?;
+        self.pending = false;
+        Some(reply)
+    }
+}
+
 fn run_realtime(
     controls: &Receiver<CryptoRealtimeControl>,
     events: &CryptoEventSender,
@@ -446,54 +497,94 @@ fn run_realtime(
     wake: &ProviderCoordinatorWake,
     liquidation_ledger: &LiquidationLedger,
 ) {
-    let mut http = BinanceHttpClient::default();
-    run_direct(
-        controls,
-        events,
-        stop,
-        ws_generation,
-        wake,
-        |feed, demand| {
-            let futures_market = SegmentSocket::new(
-                BinanceMarketKind::UsdmPerp,
-                SegmentRole::FuturesMarket,
-                BINANCE_FUTURES_MARKET_WS_URL,
-            );
-            let futures_public = SegmentSocket::new(
-                BinanceMarketKind::UsdmPerp,
-                SegmentRole::FuturesPublic,
-                BINANCE_FUTURES_PUBLIC_WS_URL,
-            );
-            let spot = SegmentSocket::new(
-                BinanceMarketKind::Spot,
-                SegmentRole::All,
-                BINANCE_SPOT_WS_URL,
-            );
-            feed.drive(
-                controls,
-                demand,
-                BinanceSockets {
-                    futures_market,
-                    futures_public,
-                    spot,
-                    http: &mut http,
-                    liquidation_ledger,
-                    backfilled_trades: BTreeSet::new(),
-                    last_ping: Instant::now(),
-                },
-            )
-        },
-    );
+    let (requests, work) = mpsc::sync_channel::<DepthRequest>(1);
+    let (results, replies) = mpsc::sync_channel(1);
+    let mut repairs = DepthRepairs {
+        requests,
+        replies,
+        recent: BTreeMap::new(),
+        pending: false,
+    };
+    let worker_stop = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let cancel = Arc::clone(&worker_stop);
+        scope.spawn(move || {
+            let mut http = BinanceHttpClient::default();
+            while let Ok(request) = work.recv() {
+                let snapshot = http
+                    .fetch_depth_snapshot(
+                        request.key.0,
+                        &request.key.1,
+                        1_000,
+                        BinanceHttpConfig::default(),
+                        &cancel,
+                    )
+                    .ok();
+                if results.send((request, snapshot)).is_err() {
+                    return;
+                }
+            }
+        });
+        let mut trade_http = BinanceHttpClient::default();
+        run_direct(
+            controls,
+            events,
+            stop,
+            ws_generation,
+            wake,
+            |feed, demand| {
+                feed.drive(
+                    controls,
+                    demand,
+                    BinanceSockets::new(&mut trade_http, &mut repairs, liquidation_ledger),
+                )
+            },
+        );
+        worker_stop.store(true, Ordering::Release);
+        drop(repairs);
+    });
 }
 
 struct BinanceSockets<'a> {
     futures_market: SegmentSocket,
     futures_public: SegmentSocket,
     spot: SegmentSocket,
-    http: &'a mut BinanceHttpClient,
+    trade_http: &'a mut BinanceHttpClient,
+    repairs: &'a mut DepthRepairs,
     liquidation_ledger: &'a LiquidationLedger,
     backfilled_trades: BTreeSet<String>,
     last_ping: Instant,
+}
+
+impl<'a> BinanceSockets<'a> {
+    fn new(
+        trade_http: &'a mut BinanceHttpClient,
+        repairs: &'a mut DepthRepairs,
+        liquidation_ledger: &'a LiquidationLedger,
+    ) -> Self {
+        Self {
+            futures_market: SegmentSocket::new(
+                BinanceMarketKind::UsdmPerp,
+                SegmentRole::FuturesMarket,
+                BINANCE_FUTURES_MARKET_WS_URL,
+            ),
+            futures_public: SegmentSocket::new(
+                BinanceMarketKind::UsdmPerp,
+                SegmentRole::FuturesPublic,
+                BINANCE_FUTURES_PUBLIC_WS_URL,
+            ),
+            spot: SegmentSocket::new(
+                BinanceMarketKind::Spot,
+                SegmentRole::All,
+                BINANCE_SPOT_WS_URL,
+            ),
+            trade_http,
+            repairs,
+            liquidation_ledger,
+            backfilled_trades: BTreeSet::new(),
+            last_ping: Instant::now(),
+        }
+    }
 }
 
 impl DirectSockets for BinanceSockets<'_> {
@@ -524,7 +615,7 @@ impl DirectSockets for BinanceSockets<'_> {
         backfill_binance_trades(
             demand,
             &mut self.backfilled_trades,
-            self.http,
+            self.trade_http,
             &mut futures_market.trade_dedup,
             &mut spot.trade_dedup,
             feed,
@@ -538,10 +629,10 @@ impl DirectSockets for BinanceSockets<'_> {
                 if let Ok(sym_ref) = parse_provider_symbol(&inst.provider_symbol)
                     && sym_ref.kind == seg.kind
                     && let Some(sync) = seg.books.get(&sym_ref.wire_symbol)
-                    && sync.is_synced()
+                    && sync.sync.is_synced()
                 {
                     feed.seq = feed.seq.saturating_add(1).max(1);
-                    if let Ok(snapshot) = sync.to_depth_snapshot(
+                    if let Ok(snapshot) = sync.sync.to_depth_snapshot(
                         inst.book_event(feed.generation, feed.seq, now_nanos),
                         now_ms,
                     ) {
@@ -560,6 +651,22 @@ impl DirectSockets for BinanceSockets<'_> {
         }
     }
     fn poll(&mut self, demand: &CryptoDemand, feed: &mut DirectFeed<'_>) -> SocketStatus {
+        if let Some((request, Some(snapshot))) = self.repairs.take_reply()
+            && request.generation == feed.generation
+        {
+            let (kind, symbol) = request.key;
+            let seg = match kind {
+                BinanceMarketKind::UsdmPerp => &mut self.futures_public,
+                BinanceMarketKind::Spot => &mut self.spot,
+            };
+            if let Some(inst) = find_instrument(&demand.books, kind, &symbol)
+                && let Some(book) = seg.books.get_mut(&symbol)
+                && book.sync.apply_rest_snapshot(&snapshot).is_ok()
+                && book.sync.is_synced()
+            {
+                publish_depth(book, inst, now_unix_nanos(), feed);
+            }
+        }
         let send_ping = self.last_ping.elapsed() >= PING_INTERVAL;
         let mut status = SocketStatus::Idle;
         for seg in [
@@ -575,7 +682,7 @@ impl DirectSockets for BinanceSockets<'_> {
                 seg,
                 send_ping,
                 demand,
-                self.http,
+                self.repairs,
                 self.liquidation_ledger,
                 feed,
             ) {
@@ -593,7 +700,7 @@ fn poll_segment(
     seg: &mut SegmentSocket,
     send_ping: bool,
     demand: &CryptoDemand,
-    http: &mut BinanceHttpClient,
+    repairs: &mut DepthRepairs,
     liquidation_ledger: &LiquidationLedger,
     feed: &mut DirectFeed<'_>,
 ) -> bool {
@@ -618,7 +725,7 @@ fn poll_segment(
         };
         let read = sock.read_event_with(deadline, |text| {
             seg.last_activity = Instant::now();
-            handle_binance_frame(seg, text, demand, http, liquidation_ledger, feed);
+            handle_binance_frame(seg, text, demand, repairs, liquidation_ledger, feed);
         });
         seg.socket = Some(sock);
         match read {
@@ -701,7 +808,7 @@ fn handle_binance_frame(
     seg: &mut SegmentSocket,
     text: &str,
     demand: &CryptoDemand,
-    http: &mut BinanceHttpClient,
+    repairs: &mut DepthRepairs,
     liquidation_ledger: &LiquidationLedger,
     feed: &mut DirectFeed<'_>,
 ) {
@@ -742,7 +849,7 @@ fn handle_binance_frame(
             }
         }
         BinanceWsEvent::DepthUpdate(raw) => {
-            binance_depth(seg, &raw, demand, http, received_nanos, feed);
+            binance_depth(seg, &raw, demand, repairs, received_nanos, feed);
         }
         BinanceWsEvent::ForceOrder(raw) => {
             if let Ok((sym, event)) = decode_force_order(&raw) {
@@ -791,7 +898,7 @@ fn binance_depth(
     seg: &mut SegmentSocket,
     raw: &serde_json::value::RawValue,
     demand: &CryptoDemand,
-    http: &mut BinanceHttpClient,
+    repairs: &mut DepthRepairs,
     received_nanos: i64,
     feed: &mut DirectFeed<'_>,
 ) {
@@ -799,60 +906,43 @@ fn binance_depth(
         return;
     };
     let sym = delta.symbol.clone();
-    let event_time_ms = delta.event_time_ms;
     let Some(inst) = find_instrument(&demand.books, seg.kind, &sym) else {
         return;
     };
-    let sync = seg
-        .books
-        .entry(sym.clone())
-        .or_insert_with(|| BinanceOrderBookSync::new(seg.kind));
-    match sync.on_ws_delta(delta) {
-        BookSyncOutcome::Updated => {
-            feed.seq = feed.seq.saturating_add(1).max(1);
-            if let Ok(snapshot) = sync.to_depth_snapshot(
+    let book = seg.books.entry(sym.clone()).or_insert_with(|| LiveBook {
+        sync: BinanceOrderBookSync::new(seg.kind),
+        exchange_ms: delta.event_time_ms,
+    });
+    book.exchange_ms = delta.event_time_ms;
+    match book.sync.on_ws_delta(delta) {
+        BookSyncOutcome::Updated if book.sync.is_synced() => {
+            publish_depth(book, inst, received_nanos, feed);
+            if let Some(quote) = book.sync.to_top_of_book(
                 inst.book_event(feed.generation, feed.seq, received_nanos),
-                event_time_ms,
-            ) {
-                feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
-            }
-            if let Some(quote) = sync.to_top_of_book(
-                inst.book_event(feed.generation, feed.seq, received_nanos),
-                event_time_ms,
+                book.exchange_ms,
             ) {
                 feed.emit(CryptoRealtimeEvent::Quote(feed.generation, quote));
             }
         }
+        BookSyncOutcome::Updated => {}
         BookSyncOutcome::BufferedAwaitingSnapshot | BookSyncOutcome::NeedsResync => {
-            let can_resync = seg
-                .last_resync
-                .get(&sym)
-                .is_none_or(|at| at.elapsed() >= RESYNC_COOLDOWN);
-            if can_resync {
-                seg.last_resync.insert(sym.clone(), Instant::now());
-                if let Ok(rest_snap) = http.fetch_depth_snapshot(
-                    seg.kind,
-                    &sym,
-                    1_000,
-                    BinanceHttpConfig::default(),
-                    feed.stop,
-                ) {
-                    if sync.apply_rest_snapshot(&rest_snap).is_ok() {
-                        feed.seq = feed.seq.saturating_add(1).max(1);
-                        if let Ok(snapshot) = sync.to_depth_snapshot(
-                            inst.book_event(feed.generation, feed.seq, received_nanos),
-                            event_time_ms,
-                        ) {
-                            feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
-                        }
-                    } else if let Some(fast_retry) =
-                        Instant::now().checked_sub(Duration::from_millis(1_750))
-                    {
-                        seg.last_resync.insert(sym.clone(), fast_retry);
-                    }
-                }
-            }
+            repairs.request((seg.kind, sym), feed.generation, Instant::now());
         }
+    }
+}
+
+fn publish_depth(
+    book: &LiveBook,
+    inst: &CryptoInstrumentDemand,
+    received_nanos: i64,
+    feed: &mut DirectFeed<'_>,
+) {
+    feed.seq = feed.seq.saturating_add(1).max(1);
+    if let Ok(snapshot) = book.sync.to_depth_snapshot(
+        inst.book_event(feed.generation, feed.seq, received_nanos),
+        book.exchange_ms,
+    ) {
+        feed.emit(CryptoRealtimeEvent::Depth(feed.generation, snapshot));
     }
 }
 
@@ -884,6 +974,15 @@ mod tests {
         }
     }
 
+    fn test_sink() -> aeris_market_runtime::plugin::ProviderEventSink {
+        aeris_market_runtime::plugin::ProviderEventSink {
+            epoch: aeris_market_runtime::engine::fence::EpochSequence::<
+                aeris_market_runtime::engine::fence::ProviderTag,
+            >::default()
+            .next(),
+        }
+    }
+
     #[test]
     fn single_decode_routes_agg_trade_and_book_ticker_to_matching_symbol_only() {
         let mut seg = SegmentSocket::new(
@@ -894,14 +993,16 @@ mod tests {
         let demand = multi_symbol_demand();
         let (tx, rx) = mpsc::sync_channel(16);
         let events = CryptoEventSender::new(tx, "binance");
-        let sink = aeris_market_runtime::plugin::ProviderEventSink {
-            epoch: aeris_market_runtime::engine::fence::EpochSequence::<
-                aeris_market_runtime::engine::fence::ProviderTag,
-            >::default()
-            .next(),
-        };
+        let sink = test_sink();
         let wake = ProviderCoordinatorWake::for_tests();
-        let mut http = BinanceHttpClient::default();
+        let (requests, _work) = mpsc::sync_channel(1);
+        let (_tx, replies) = mpsc::sync_channel(1);
+        let mut repairs = DepthRepairs {
+            requests,
+            replies,
+            recent: BTreeMap::new(),
+            pending: false,
+        };
         let stop = Arc::new(AtomicBool::new(false));
         let liquidation_ledger = LiquidationLedger::new();
         let mut feed = DirectFeed::new(sink, &events, &wake, &stop, 7);
@@ -910,7 +1011,7 @@ mod tests {
                 &mut seg,
                 frame,
                 &demand,
-                &mut http,
+                &mut repairs,
                 &liquidation_ledger,
                 &mut feed,
             );
@@ -953,5 +1054,98 @@ mod tests {
             }
             _ => panic!("expected Quote event"),
         }
+    }
+
+    fn depth_frame(symbol: &str) -> String {
+        format!(
+            r#"{{"stream":"{symbol}@depth@100ms","data":{{"e":"depthUpdate","E":1700000000050,"s":"{symbol}","U":120,"u":130,"pu":119,"b":[["100","2"]],"a":[]}}}}"#
+        )
+    }
+
+    fn reply_with_depth_image(results: &SyncSender<DepthReply>, request: DepthRequest) {
+        let image = aeris_binance_market_adapter::decode_depth_snapshot(
+            br#"{"lastUpdateId":125,"bids":[["100","1"]],"asks":[["101","1"]]}"#,
+        )
+        .expect("valid snapshot");
+        results
+            .try_send((request, Some(image)))
+            .expect("return REST snapshot");
+    }
+
+    fn fake_depth_worker() -> (DepthRepairs, Receiver<DepthRequest>, SyncSender<DepthReply>) {
+        let (requests, work) = mpsc::sync_channel(1);
+        let (results, replies) = mpsc::sync_channel(1);
+        (
+            DepthRepairs {
+                requests,
+                replies,
+                recent: BTreeMap::new(),
+                pending: false,
+            },
+            work,
+            results,
+        )
+    }
+
+    #[test]
+    fn stalled_depth_repair_does_not_block_quotes_or_repeat_on_reconnect() {
+        let (mut repairs, work, results) = fake_depth_worker();
+        let (tx, rx) = mpsc::sync_channel(16);
+        let events = CryptoEventSender::new(tx, "binance");
+        let sink = test_sink();
+        let wake = ProviderCoordinatorWake::for_tests();
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut trade_http = BinanceHttpClient::default();
+        let ledger = LiquidationLedger::new();
+        let mut sockets = BinanceSockets::new(&mut trade_http, &mut repairs, &ledger);
+        let mut demand = multi_symbol_demand();
+        demand.books = demand.quotes.clone();
+        let dispatch = |sockets: &mut BinanceSockets<'_>, text: &str, feed: &mut DirectFeed<'_>| {
+            handle_binance_frame(
+                &mut sockets.futures_public,
+                text,
+                &demand,
+                sockets.repairs,
+                &ledger,
+                feed,
+            );
+        };
+
+        let btc = depth_frame("BTCUSDT");
+        let before_request = Instant::now();
+        let mut feed = DirectFeed::new(sink, &events, &wake, &stop, 7);
+        dispatch(&mut sockets, &btc, &mut feed);
+        let stalled = work.try_recv().expect("one BTC snapshot requested");
+        for _ in 0..16 {
+            dispatch(&mut sockets, &btc, &mut feed);
+        }
+        let quote = r#"{"stream":"ethusdt@bookTicker","data":{"e":"bookTicker","u":10,"s":"ETHUSDT","b":"100","B":"2","a":"101","A":"2","T":1700000000300,"E":1700000000301}}"#;
+        dispatch(&mut sockets, quote, &mut feed);
+        let event = rx.try_recv().expect("quote while REST stalled").value;
+        assert!(matches!(event, CryptoRealtimeEvent::Quote(7, _)));
+        assert!(work.try_recv().is_err());
+
+        sockets.close();
+        let mut feed = DirectFeed::new(sink, &events, &wake, &stop, 8);
+        dispatch(&mut sockets, &btc, &mut feed);
+        assert!(work.try_recv().is_err(), "no duplicate in-flight repair");
+        reply_with_depth_image(&results, stalled);
+        sockets.poll(&demand, &mut feed);
+        assert!(rx.try_recv().is_err(), "old result cannot publish");
+        let key = (BinanceMarketKind::UsdmPerp, "BTCUSDT".to_owned());
+        sockets
+            .repairs
+            .request(key, 8, before_request + Duration::from_secs(1));
+        assert!(work.try_recv().is_err(), "socket change preserves cooldown");
+
+        dispatch(&mut sockets, &depth_frame("ETHUSDT"), &mut feed);
+        reply_with_depth_image(&results, work.try_recv().expect("new active market repair"));
+        sockets.poll(&demand, &mut feed);
+        let event = rx.try_recv().expect("publish bridged depth").value;
+        let CryptoRealtimeEvent::Depth(8, depth) = event else {
+            panic!("expected current bridged depth");
+        };
+        assert_eq!(depth.metadata.instrument_id, "binance:usdm:ETHUSDT");
+        assert_eq!(depth.bids[0].quantity, 200_000_000, "live bridge quantity");
     }
 }
