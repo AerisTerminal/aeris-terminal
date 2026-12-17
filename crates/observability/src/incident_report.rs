@@ -122,11 +122,26 @@ pub fn report_incident(
     let _ = sender.try_send(incident);
 }
 
-/// Records measured Rithmic recovery in the local rotating log only.
-pub fn report_local_rithmic_recovery(elapsed: Duration) {
-    crate::diagnostic!(
-        "{LOCAL_RECOVERY_MARKER} provider=rithmic duration_ms={}",
-        elapsed.as_millis()
+/// Limit timing to feeds with a verified completion signal.
+#[must_use]
+pub fn measures_feed_recovery(provider: &str, has_trade_history: bool) -> bool {
+    provider == "binance" || (provider == "rithmic" && has_trade_history)
+}
+
+pub fn report_feed_recovery(provider: &str, generation: u64, elapsed: Duration) {
+    if provider == "rithmic" {
+        crate::diagnostic!(
+            "{LOCAL_RECOVERY_MARKER} provider=rithmic duration_ms={}",
+            elapsed.as_millis()
+        );
+    }
+    report_incident(
+        DiagnosticIncidentKind::FeedRecovered {
+            duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+        },
+        provider,
+        generation,
+        "",
     );
 }
 

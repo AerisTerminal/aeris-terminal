@@ -400,11 +400,11 @@ impl SeriesLifecycle {
 
     pub(super) fn start_feed_recovery(&mut self) {
         if self.history_ready()
-            && (self.series.provider_id == "binance"
-                || (self.series.provider_id == "rithmic"
-                    && self
-                        .trade_model()
-                        .is_some_and(|model| !model.is_live_only())))
+            && aeris_observability::measures_feed_recovery(
+                &self.series.provider_id,
+                self.trade_model()
+                    .is_some_and(|model| !model.is_live_only()),
+            )
         {
             self.recovery_started
                 .get_or_insert_with(|| self.clock.monotonic());
@@ -416,16 +416,10 @@ impl SeriesLifecycle {
             return;
         };
         let elapsed = self.clock.monotonic().saturating_duration_since(started);
-        if self.series.provider_id == "rithmic" {
-            aeris_observability::report_local_rithmic_recovery(elapsed);
-        }
-        aeris_observability::report_incident(
-            aeris_observability::DiagnosticIncidentKind::FeedRecovered {
-                duration_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
-            },
+        aeris_observability::report_feed_recovery(
             &self.series.provider_id,
             self.generation.0.get(),
-            "",
+            elapsed,
         );
     }
 

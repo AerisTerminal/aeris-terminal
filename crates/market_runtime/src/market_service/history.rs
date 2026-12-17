@@ -1531,7 +1531,7 @@ impl Coordinator<'_> {
         self.series_live_if_ready(series);
         self.execute_studies_after_history_install(series, repaired_timestamp_span);
         if (!seeds_live || self.publish_seeded_handoff(series)) && range.is_none() {
-            self.report_rithmic_recovery(ticket);
+            self.report_trade_recovery(ticket);
         }
         if let Some(coverage) = self.history.coverage_mut(series, ticket.provider) {
             coverage.confirmed_empty = None;
@@ -1549,10 +1549,10 @@ impl Coordinator<'_> {
         self.dispatch_deferred_history(ticket, generation);
     }
 
-    fn report_rithmic_recovery(&mut self, ticket: &HistoryTicket) {
-        if ticket.series.provider_id == "rithmic"
-            && !self.history.is_detached(&ticket.series, ticket.provider)
+    fn report_trade_recovery(&mut self, ticket: &HistoryTicket) {
+        if !self.history.is_detached(&ticket.series, ticket.provider)
             && let Some(live) = self.series.get_mut(&ticket.series)
+            && live.trade_model().is_some()
         {
             live.finish_feed_recovery();
         }
