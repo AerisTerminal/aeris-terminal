@@ -23,6 +23,7 @@ const LOCAL_RECOVERY_MARKER: &str = "feed_recovery_succeeded";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DiagnosticIncidentKind {
     FeedRecovering,
+    FeedRecovered { duration_ms: u64 },
     FeedDisconnected,
     QueueOverflow,
     ProviderRetryExhausted,
@@ -33,6 +34,7 @@ impl DiagnosticIncidentKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::FeedRecovering => "feed_recovering",
+            Self::FeedRecovered { .. } => "feed_recovered",
             Self::FeedDisconnected => "feed_disconnected",
             Self::QueueOverflow => "queue_overflow",
             Self::ProviderRetryExhausted => "provider_retry_exhausted",

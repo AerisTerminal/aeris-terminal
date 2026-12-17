@@ -168,6 +168,8 @@ struct DiagnosticUploadPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     incident_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     generation: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<String>,
@@ -247,11 +249,20 @@ impl IncidentThrottle {
         {
             return;
         }
-        // Flush the rotating log writer so lines preceding the incident are captured.
-        if !flush_diagnostics() {
-            diagnostic!("Aeris diagnostics log could not flush before incident capture");
-        }
-        let log_tail = read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES);
+        let (duration_ms, log_tail) = match incident.kind {
+            aeris_observability::DiagnosticIncidentKind::FeedRecovered { duration_ms } => {
+                (Some(duration_ms), String::new())
+            }
+            _ => {
+                if !flush_diagnostics() {
+                    diagnostic!("Aeris diagnostics log could not flush before incident capture");
+                }
+                (
+                    None,
+                    read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES),
+                )
+            }
+        };
         let report_id = hash_id(&format!(
             "incident:{session_id}:{}:{}:{}",
             incident.provider,
@@ -271,6 +282,7 @@ impl IncidentThrottle {
             session_id: session_id.to_string(),
             provider: Some(incident.provider),
             incident_type: Some(incident.kind.as_str().to_string()),
+            duration_ms,
             generation: Some(incident.generation),
             detail: Some(incident.detail),
             crash_report: None,
@@ -324,6 +336,7 @@ fn ship_pending_crashes(
             session_id: session_id.to_string(),
             provider: None,
             incident_type: None,
+            duration_ms: None,
             generation: None,
             detail: None,
             crash_report: Some(crash_report),
@@ -556,7 +569,7 @@ mod tests {
     fn uploader_ships_pending_crashes_once_and_debounces_runtime_incidents() {
         let (dir, log_path) = setup_uploader_fixture();
 
-        let (endpoint, received, server) = spawn_mock_server(2);
+        let (endpoint, received, server) = spawn_mock_server(3);
         let config = DiagnosticsUploaderConfig {
             logs_directory: dir.clone(),
             log_path,
@@ -593,12 +606,23 @@ mod tests {
             "Duplicate within cooldown must be suppressed",
         );
 
-        wait_for_payloads(&received, 2);
+        aeris_observability::report_incident(
+            DiagnosticIncidentKind::FeedRecovered { duration_ms: 1420 },
+            "binance",
+            4,
+            "",
+        );
+        wait_for_payloads(&received, 3);
         drop(guard);
         let _ = server.join();
 
         let payloads = received.lock().expect("received payloads mutex locks");
-        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads.len(), 3);
+        let recovery: serde_json::Value = serde_json::from_str(&payloads[2]).unwrap();
+        assert_eq!(recovery["incident_type"], "feed_recovered");
+        assert_eq!(recovery["duration_ms"], 1420);
+        assert_eq!(recovery["log_tail"], "");
+        assert_eq!(recovery["provider"], "binance");
         for payload in payloads.iter() {
             assert!(!payload.contains("feed_recovery_succeeded"));
             assert!(!payload.contains("3820"));
