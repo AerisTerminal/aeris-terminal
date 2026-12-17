@@ -737,14 +737,15 @@ fn dispatch_crypto_catalog(
 /// `coinbase`, and `crypto_agg` never duplicate exchange catalog HTTP fetches.
 #[derive(Default)]
 pub(crate) struct SharedCryptoCatalogs {
-    binance: std::sync::Mutex<Option<(Instant, Arc<aeris_binance_market_adapter::BinanceCatalog>)>>,
-    bybit: std::sync::Mutex<Option<(Instant, Arc<aeris_bybit_market_adapter::BybitCatalog>)>>,
-    okx: std::sync::Mutex<Option<(Instant, Arc<aeris_okx_market_adapter::OkxCatalog>)>>,
+    binance: std::sync::Mutex<Option<TimedCatalog<aeris_binance_market_adapter::BinanceCatalog>>>,
+    bybit: std::sync::Mutex<Option<TimedCatalog<aeris_bybit_market_adapter::BybitCatalog>>>,
+    okx: std::sync::Mutex<Option<TimedCatalog<aeris_okx_market_adapter::OkxCatalog>>>,
     coinbase:
-        std::sync::Mutex<Option<(Instant, Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>)>>,
+        std::sync::Mutex<Option<TimedCatalog<aeris_coinbase_market_adapter::CoinbaseCatalog>>>,
 }
 
-const SHARED_CATALOG_TTL: Duration = Duration::from_mins(15);
+pub(crate) type TimedCatalog<C> = (Instant, Arc<C>);
+pub(crate) const SHARED_CATALOG_TTL: Duration = Duration::from_mins(15);
 
 impl SharedCryptoCatalogs {
     pub(crate) fn get_or_fetch_binance(
@@ -752,13 +753,14 @@ impl SharedCryptoCatalogs {
         force_refresh: bool,
     ) -> CryptoResult<Arc<aeris_binance_market_adapter::BinanceCatalog>> {
         self.get_or_fetch_binance_with_timeout(force_refresh, None)
+            .map(|(_, catalog)| catalog)
     }
 
     pub(crate) fn get_or_fetch_binance_with_timeout(
         &self,
         force_refresh: bool,
         timeout: Option<Duration>,
-    ) -> CryptoResult<Arc<aeris_binance_market_adapter::BinanceCatalog>> {
+    ) -> CryptoResult<TimedCatalog<aeris_binance_market_adapter::BinanceCatalog>> {
         let mut guard = self
             .binance
             .lock()
@@ -767,15 +769,16 @@ impl SharedCryptoCatalogs {
             && let Some((at, catalog)) = guard.as_ref()
             && at.elapsed() < SHARED_CATALOG_TTL
         {
-            return Ok(Arc::clone(catalog));
+            return Ok((*at, Arc::clone(catalog)));
         }
         let mut config = aeris_binance_market_adapter::BinanceHttpConfig::default();
         if let Some(timeout) = timeout {
             config.timeout = timeout;
         }
         let loaded = Arc::new(aeris_binance_market_adapter::fetch_catalog(config)?);
-        *guard = Some((Instant::now(), Arc::clone(&loaded)));
-        Ok(loaded)
+        let loaded_at = Instant::now();
+        *guard = Some((loaded_at, Arc::clone(&loaded)));
+        Ok((loaded_at, loaded))
     }
 
     pub(crate) fn get_or_fetch_bybit(
@@ -783,13 +786,14 @@ impl SharedCryptoCatalogs {
         force_refresh: bool,
     ) -> CryptoResult<Arc<aeris_bybit_market_adapter::BybitCatalog>> {
         self.get_or_fetch_bybit_with_timeout(force_refresh, None)
+            .map(|(_, catalog)| catalog)
     }
 
     pub(crate) fn get_or_fetch_bybit_with_timeout(
         &self,
         force_refresh: bool,
         timeout: Option<Duration>,
-    ) -> CryptoResult<Arc<aeris_bybit_market_adapter::BybitCatalog>> {
+    ) -> CryptoResult<TimedCatalog<aeris_bybit_market_adapter::BybitCatalog>> {
         let mut guard = self
             .bybit
             .lock()
@@ -798,15 +802,16 @@ impl SharedCryptoCatalogs {
             && let Some((at, catalog)) = guard.as_ref()
             && at.elapsed() < SHARED_CATALOG_TTL
         {
-            return Ok(Arc::clone(catalog));
+            return Ok((*at, Arc::clone(catalog)));
         }
         let mut config = aeris_bybit_market_adapter::BybitHttpConfig::default();
         if let Some(timeout) = timeout {
             config.timeout = timeout;
         }
         let loaded = Arc::new(aeris_bybit_market_adapter::fetch_catalog(config)?);
-        *guard = Some((Instant::now(), Arc::clone(&loaded)));
-        Ok(loaded)
+        let loaded_at = Instant::now();
+        *guard = Some((loaded_at, Arc::clone(&loaded)));
+        Ok((loaded_at, loaded))
     }
 
     pub(crate) fn get_or_fetch_okx(
@@ -814,13 +819,14 @@ impl SharedCryptoCatalogs {
         force_refresh: bool,
     ) -> CryptoResult<Arc<aeris_okx_market_adapter::OkxCatalog>> {
         self.get_or_fetch_okx_with_timeout(force_refresh, None)
+            .map(|(_, catalog)| catalog)
     }
 
     pub(crate) fn get_or_fetch_okx_with_timeout(
         &self,
         force_refresh: bool,
         timeout: Option<Duration>,
-    ) -> CryptoResult<Arc<aeris_okx_market_adapter::OkxCatalog>> {
+    ) -> CryptoResult<TimedCatalog<aeris_okx_market_adapter::OkxCatalog>> {
         let mut guard = self
             .okx
             .lock()
@@ -829,15 +835,16 @@ impl SharedCryptoCatalogs {
             && let Some((at, catalog)) = guard.as_ref()
             && at.elapsed() < SHARED_CATALOG_TTL
         {
-            return Ok(Arc::clone(catalog));
+            return Ok((*at, Arc::clone(catalog)));
         }
         let mut config = aeris_okx_market_adapter::OkxHttpConfig::default();
         if let Some(timeout) = timeout {
             config.timeout = timeout;
         }
         let loaded = Arc::new(aeris_okx_market_adapter::fetch_catalog(config)?);
-        *guard = Some((Instant::now(), Arc::clone(&loaded)));
-        Ok(loaded)
+        let loaded_at = Instant::now();
+        *guard = Some((loaded_at, Arc::clone(&loaded)));
+        Ok((loaded_at, loaded))
     }
 
     pub(crate) fn get_or_fetch_coinbase(
@@ -845,13 +852,14 @@ impl SharedCryptoCatalogs {
         force_refresh: bool,
     ) -> CryptoResult<Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>> {
         self.get_or_fetch_coinbase_with_timeout(force_refresh, None)
+            .map(|(_, catalog)| catalog)
     }
 
     pub(crate) fn get_or_fetch_coinbase_with_timeout(
         &self,
         force_refresh: bool,
         timeout: Option<Duration>,
-    ) -> CryptoResult<Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>> {
+    ) -> CryptoResult<TimedCatalog<aeris_coinbase_market_adapter::CoinbaseCatalog>> {
         let mut guard = self
             .coinbase
             .lock()
@@ -860,15 +868,16 @@ impl SharedCryptoCatalogs {
             && let Some((at, catalog)) = guard.as_ref()
             && at.elapsed() < SHARED_CATALOG_TTL
         {
-            return Ok(Arc::clone(catalog));
+            return Ok((*at, Arc::clone(catalog)));
         }
         let mut config = aeris_coinbase_market_adapter::CoinbaseHttpConfig::default();
         if let Some(timeout) = timeout {
             config.timeout = timeout;
         }
         let loaded = Arc::new(aeris_coinbase_market_adapter::fetch_catalog(config)?);
-        *guard = Some((Instant::now(), Arc::clone(&loaded)));
-        Ok(loaded)
+        let loaded_at = Instant::now();
+        *guard = Some((loaded_at, Arc::clone(&loaded)));
+        Ok((loaded_at, loaded))
     }
 }
 

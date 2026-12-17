@@ -45,12 +45,12 @@ use aeris_market_runtime::{
     ProviderInstrumentKind, ProviderInstrumentSearchResult, ProviderInstrumentSummary,
     ProviderPresentationDescriptor,
     plugin::{
-        AlertDemandUpdate, CalendarBarStamp, CandleAdmission, CandleDemandPolicy, CatalogPublisher,
-        CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy, DepthCapabilities,
-        HistoryRequest, HistorySnapshot, LiveModel, ProviderCandleRepair, ProviderCandleSymbol,
-        ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor, ProviderEventSink,
-        ProviderHistoryCapabilities, ProviderRecoveryPolicy, ProviderRuntimeSpec, QuoteCapability,
-        ReconnectPolicy, TradeDemandPolicy,
+        AlertDemandUpdate, COMMAND_CAPACITY, CalendarBarStamp, CandleAdmission, CandleDemandPolicy,
+        CatalogPublisher, CatalogSessionBinding, ConcurrencyLimits, DemandFlushPolicy,
+        DepthCapabilities, HistoryRequest, HistorySnapshot, LiveModel, ProviderCandleRepair,
+        ProviderCandleSymbol, ProviderCapabilities, ProviderCoordinatorWake, ProviderDescriptor,
+        ProviderEventSink, ProviderHistoryCapabilities, ProviderRecoveryPolicy,
+        ProviderRuntimeSpec, QuoteCapability, ReconnectPolicy, TradeDemandPolicy,
     },
 };
 use aeris_observability::diagnostic;
@@ -67,14 +67,15 @@ use crate::{
         CATALOG_POLL_INTERVAL, CATALOG_REFRESH_INTERVAL, CatalogWorker, CryptoCandleBatcher,
         CryptoCatalogControl, CryptoCatalogEvent, CryptoDemand, CryptoEventSender,
         CryptoHistorySource, CryptoInstrument, CryptoRealtimeControl, CryptoRealtimeEvent,
-        CryptoTradeBatcher, CryptoWorkerConfig, SharedCryptoCatalogs, SharedLiquidationLedgers,
-        crypto_provider_spec, emit_data, emit_lifecycle, next_session_sink, now_unix_nanos,
-        publish_catalog_event,
+        CryptoTradeBatcher, CryptoWorkerConfig, SHARED_CATALOG_TTL, SharedCryptoCatalogs,
+        SharedLiquidationLedgers, TimedCatalog, crypto_provider_spec, emit_data, emit_lifecycle,
+        next_session_sink, now_unix_nanos, publish_catalog_event,
     },
 };
 
 pub(crate) const AGGREGATED_ACCOUNT_ID: &str = "crypto-agg-public";
 pub(crate) const AGGREGATED_ENTITLEMENT_ID: &str = "crypto-agg-public";
+const CATALOG_COMPLETION_POLL: Duration = Duration::from_millis(100);
 const CATALOG_WORKER_NAME: &str = "aeris-crypto-agg-catalog";
 const PROVIDER_WORKER_NAME: &str = "aeris-crypto-agg-provider";
 const CANDLE_PUBLISH_INTERVAL: Duration = Duration::from_millis(33);
@@ -237,6 +238,7 @@ impl AggregatedInstrument {
 pub(crate) struct AggregatedCatalog {
     instruments: Vec<AggregatedInstrument>,
     by_provider_symbol: BTreeMap<String, usize>,
+    verified_until: Option<Instant>,
 }
 
 impl AggregatedCatalog {
@@ -254,11 +256,17 @@ impl AggregatedCatalog {
         Self {
             instruments,
             by_provider_symbol,
+            verified_until: None,
         }
     }
 
     fn is_empty(&self) -> bool {
         self.instruments.is_empty()
+    }
+
+    fn can_resolve_selection(&self) -> bool {
+        self.verified_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     fn get(&self, provider_symbol: &str) -> Option<&AggregatedInstrument> {
@@ -390,12 +398,9 @@ pub(crate) fn provider_spec(
         },
         move |controls, events, ws_gen, stop| {
             run_catalog(
-                controls,
-                events,
-                ws_gen,
-                stop,
+                &aggregate_catalog_worker(controls, events, ws_gen, stop),
                 &cat_for_cat,
-                &shared_catalogs,
+                |refresh| fetch_combined_catalog(&shared_catalogs, refresh),
             );
         },
         move |controls, events, stop, ws_gen, wake| {
@@ -987,10 +992,10 @@ fn fetch_remaining_history(
 }
 
 struct VenueCatalogs {
-    binance: Option<Arc<aeris_binance_market_adapter::BinanceCatalog>>,
-    bybit: Option<Arc<aeris_bybit_market_adapter::BybitCatalog>>,
-    okx: Option<Arc<aeris_okx_market_adapter::OkxCatalog>>,
-    coinbase: Option<Arc<aeris_coinbase_market_adapter::CoinbaseCatalog>>,
+    binance: Option<TimedCatalog<aeris_binance_market_adapter::BinanceCatalog>>,
+    bybit: Option<TimedCatalog<aeris_bybit_market_adapter::BybitCatalog>>,
+    okx: Option<TimedCatalog<aeris_okx_market_adapter::OkxCatalog>>,
+    coinbase: Option<TimedCatalog<aeris_coinbase_market_adapter::CoinbaseCatalog>>,
     hyperliquid: Option<aeris_hyperliquid_market_adapter::HyperliquidCatalog>,
 }
 
@@ -1107,15 +1112,28 @@ fn fetch_combined_catalog(
     shared_catalogs: &SharedCryptoCatalogs,
     force_refresh: bool,
 ) -> CryptoResult<AggregatedCatalog> {
-    let VenueCatalogs {
-        binance,
-        bybit,
-        okx,
-        coinbase,
-        hyperliquid,
-    } = fetch_venue_catalogs(shared_catalogs, force_refresh);
+    merge_venue_catalogs(fetch_venue_catalogs(shared_catalogs, force_refresh))
+}
+
+impl VenueCatalogs {
+    fn verification_deadline(&self) -> Option<Instant> {
+        [
+            self.binance.as_ref().map(|cat| cat.0),
+            self.bybit.as_ref().map(|cat| cat.0),
+            self.okx.as_ref().map(|cat| cat.0),
+            self.coinbase.as_ref().map(|cat| cat.0),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|at| at + SHARED_CATALOG_TTL)
+    }
+}
+
+fn merge_venue_catalogs(catalogs: VenueCatalogs) -> CryptoResult<AggregatedCatalog> {
+    let verified_until = catalogs.verification_deadline();
     let mut grouped: BTreeMap<CanonicalCryptoKey, AggregatedInstrument> = BTreeMap::new();
-    if let Some(cat) = binance {
+    if let Some((_, cat)) = catalogs.binance {
         for item in cat.instruments() {
             let entry = merge_listing(
                 &mut grouped,
@@ -1128,7 +1146,7 @@ fn fetch_combined_catalog(
             entry.binance = Some((item.kind, item.wire_symbol.clone()));
         }
     }
-    if let Some(cat) = bybit {
+    if let Some((_, cat)) = catalogs.bybit {
         for item in cat.instruments() {
             let entry = merge_listing(
                 &mut grouped,
@@ -1141,7 +1159,7 @@ fn fetch_combined_catalog(
             entry.bybit = Some((item.kind, item.wire_symbol.clone()));
         }
     }
-    if let Some(cat) = okx {
+    if let Some((_, cat)) = catalogs.okx {
         for item in cat.instruments() {
             let entry = merge_listing(
                 &mut grouped,
@@ -1154,10 +1172,10 @@ fn fetch_combined_catalog(
             entry.okx = Some((item.kind, item.inst_id.clone(), item.ct_val_fixed));
         }
     }
-    if let Some(cat) = coinbase {
+    if let Some((_, cat)) = catalogs.coinbase {
         merge_coinbase(&mut grouped, &cat);
     }
-    if let Some(cat) = hyperliquid {
+    if let Some(cat) = catalogs.hyperliquid {
         merge_hyperliquid(&mut grouped, &cat);
     }
 
@@ -1170,7 +1188,9 @@ fn fetch_combined_catalog(
             "aggregated crypto catalog could not reach constituent exchanges".to_string(),
         ));
     }
-    Ok(AggregatedCatalog::from_instruments(multi_venue))
+    let mut catalog = AggregatedCatalog::from_instruments(multi_venue);
+    catalog.verified_until = verified_until;
+    Ok(catalog)
 }
 
 // Hyperliquid core perps are USDC-margined; keep them in USDC pairs so USDT
@@ -1191,10 +1211,9 @@ fn merge_hyperliquid(
 
 fn load_catalog(
     shared: &SharedAggregatedCatalog,
-    shared_catalogs: &SharedCryptoCatalogs,
-    refresh: bool,
+    loaded: CryptoResult<AggregatedCatalog>,
 ) -> CryptoResult<()> {
-    let loaded = fetch_combined_catalog(shared_catalogs, refresh)?;
+    let loaded = loaded?;
     let mut guard = shared
         .write()
         .map_err(|_| CryptoError::Transport("aggregated catalog lock poisoned".into()))?;
@@ -1204,14 +1223,13 @@ fn load_catalog(
 
 fn resolve_catalog_command(
     worker: &CatalogWorker<'_>,
-    shared: &SharedAggregatedCatalog,
+    catalog: &AggregatedCatalog,
     command: &CryptoCatalogControl,
     selection_generation: &mut u64,
 ) -> Option<CryptoCatalogEvent> {
     match command {
         CryptoCatalogControl::Search(search) => {
-            let guard = shared.read().ok()?;
-            let result = guard.search(
+            let result = catalog.search(
                 &search.query,
                 usize::try_from(search.maximum_results).unwrap_or(50),
                 search.consumer_id,
@@ -1221,7 +1239,7 @@ fn resolve_catalog_command(
             Some(CryptoCatalogEvent::SearchCompleted(result))
         }
         CryptoCatalogControl::Select(select) => {
-            let item = shared.read().ok()?.get(&select.symbol)?.clone();
+            let item = catalog.get(&select.symbol)?.clone();
             *selection_generation = selection_generation.saturating_add(1);
             let venue_id = match item.key.kind {
                 CryptoMarketKind::Perp => "AGG-PERP".to_string(),
@@ -1252,78 +1270,175 @@ fn resolve_catalog_command(
     }
 }
 
-fn run_catalog(
-    controls: &Receiver<CryptoCatalogControl>,
-    events: &CatalogPublisher<CryptoCatalogEvent>,
-    ws_generation: &Arc<AtomicU64>,
-    stop: &Arc<AtomicBool>,
-    shared: &SharedAggregatedCatalog,
-    shared_catalogs: &SharedCryptoCatalogs,
-) {
-    let worker = CatalogWorker {
+fn aggregate_catalog_worker<'a>(
+    controls: &'a Receiver<CryptoCatalogControl>,
+    events: &'a CatalogPublisher<CryptoCatalogEvent>,
+    ws_generation: &'a AtomicU64,
+    stop: &'a Arc<AtomicBool>,
+) -> CatalogWorker<'a> {
+    CatalogWorker {
         controls,
         events,
         ws_generation,
         stop,
         provider: "crypto_agg",
-    };
-    let mut selection_generation: u64 = 0;
-    let mut next_refresh = Instant::now();
+    }
+}
 
-    loop {
-        if stop.load(Ordering::Acquire) {
+fn run_catalog(
+    worker: &CatalogWorker<'_>,
+    shared: &SharedAggregatedCatalog,
+    fetch: impl Fn(bool) -> CryptoResult<AggregatedCatalog> + Send,
+) {
+    thread::scope(|scope| {
+        let (start, jobs) = mpsc::sync_channel(1);
+        let (finished, replies) = mpsc::sync_channel(1);
+        scope.spawn(move || {
+            while let Ok(refresh) = jobs.recv() {
+                if finished.send(fetch(refresh)).is_err() {
+                    return;
+                }
+            }
+        });
+        drive_catalog(worker, shared, &start, &replies);
+    });
+}
+
+fn drive_catalog(
+    worker: &CatalogWorker<'_>,
+    shared: &SharedAggregatedCatalog,
+    start: &SyncSender<bool>,
+    replies: &Receiver<CryptoResult<AggregatedCatalog>>,
+) {
+    let mut next_refresh = Instant::now();
+    let mut refreshing = false;
+    let mut pending = VecDeque::new();
+    let mut selection_generation = 0;
+    while !worker.stop.load(Ordering::Acquire) {
+        let (loaded, verified) = shared.read().map_or((false, false), |catalog| {
+            (!catalog.is_empty(), catalog.can_resolve_selection())
+        });
+        if !refreshing
+            && ((loaded && Instant::now() >= next_refresh) || (!verified && !pending.is_empty()))
+        {
+            if start.try_send(loaded).is_err() {
+                return;
+            }
+            refreshing = true;
+        }
+
+        let failure = replies.try_recv().ok().and_then(|result| {
+            refreshing = false;
+            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
+            load_catalog(shared, result).err()
+        });
+        if let Some(error) = &failure
+            && publish_catalog_event(
+                worker.events,
+                CryptoCatalogEvent::RefreshFailed {
+                    detail: error.to_string(),
+                },
+                worker.stop,
+            )
+        {
             return;
         }
-        let is_loaded = shared.read().is_ok_and(|c| !c.is_empty());
-        let wait = if is_loaded {
+        if answer_catalog_commands(
+            worker,
+            shared,
+            &mut pending,
+            &mut selection_generation,
+            failure.is_some(),
+        ) {
+            return;
+        }
+
+        let wait = if refreshing {
+            CATALOG_COMPLETION_POLL
+        } else if loaded {
             next_refresh
                 .saturating_duration_since(Instant::now())
                 .min(CATALOG_POLL_INTERVAL)
         } else {
             CATALOG_POLL_INTERVAL
         };
-        match controls.recv_timeout(wait) {
-            Ok(command) => {
-                if !is_loaded {
-                    if load_catalog(shared, shared_catalogs, false).is_err() {
-                        if worker.reject(&command) {
-                            return;
-                        }
-                        continue;
-                    }
-                    next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-                }
-                let Some(event) =
-                    resolve_catalog_command(&worker, shared, &command, &mut selection_generation)
-                else {
-                    if worker.reject(&command) {
-                        return;
-                    }
-                    continue;
-                };
-                if publish_catalog_event(events, event, stop) {
+        match worker.controls.recv_timeout(wait) {
+            Ok(first) => {
+                if queue_catalog_batch(worker, &mut pending, first) {
                     return;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        if is_loaded && Instant::now() >= next_refresh {
-            let result = load_catalog(shared, shared_catalogs, true);
-            next_refresh = Instant::now() + CATALOG_REFRESH_INTERVAL;
-            if let Err(error) = result
-                && publish_catalog_event(
-                    events,
-                    CryptoCatalogEvent::RefreshFailed {
-                        detail: error.into_message(),
-                    },
-                    stop,
-                )
-            {
-                return;
-            }
+    }
+}
+
+fn queue_catalog_batch(
+    worker: &CatalogWorker<'_>,
+    pending: &mut VecDeque<CryptoCatalogControl>,
+    first: CryptoCatalogControl,
+) -> bool {
+    // Coalesce already queued replacements before delivering a ready refresh.
+    std::iter::once(first)
+        .chain(worker.controls.try_iter().take(COMMAND_CAPACITY - 1))
+        .any(|command| {
+            queue_catalog_command(pending, command).is_some_and(|old| worker.reject(&old))
+        })
+}
+
+fn queue_catalog_command(
+    pending: &mut VecDeque<CryptoCatalogControl>,
+    command: CryptoCatalogControl,
+) -> Option<CryptoCatalogControl> {
+    if let CryptoCatalogControl::Search(search) = &command
+        && !search.startup_resolve
+        && search.consumer_id != 0
+    {
+        pending.retain(|queued| {
+            !matches!(queued, CryptoCatalogControl::Search(old)
+            if !old.startup_resolve && old.consumer_id == search.consumer_id)
+        });
+    }
+    if pending.len() >= COMMAND_CAPACITY {
+        Some(command)
+    } else {
+        pending.push_back(command);
+        None
+    }
+}
+
+fn answer_catalog_commands(
+    worker: &CatalogWorker<'_>,
+    shared: &SharedAggregatedCatalog,
+    pending: &mut VecDeque<CryptoCatalogControl>,
+    selection_generation: &mut u64,
+    failed: bool,
+) -> bool {
+    if pending.is_empty() {
+        return false;
+    }
+    // A retained catalog is useful to the live session even after these terms expire,
+    // but it cannot complete a new picker search or authorize an instrument.
+    let catalog = shared
+        .read()
+        .ok()
+        .filter(|catalog| catalog.can_resolve_selection());
+    if catalog.is_none() && !failed {
+        return false;
+    }
+    while let Some(command) = pending.pop_front() {
+        let event = catalog.as_deref().and_then(|catalog| {
+            resolve_catalog_command(worker, catalog, &command, selection_generation)
+        });
+        if event.map_or_else(
+            || worker.reject(&command),
+            |event| publish_catalog_event(worker.events, event, worker.stop),
+        ) {
+            return true;
         }
     }
+    false
 }
 
 /// Live OHLCV accumulator built directly from the aggregated trade stream so
@@ -2130,6 +2245,7 @@ impl<'a> AggregateSession<'a> {
             && shared_catalog.read().is_ok_and(|cat| cat.is_empty())
             && let Ok(loaded) = fetch_combined_catalog(shared_catalogs, false)
             && let Ok(mut guard) = shared_catalog.write()
+            && guard.is_empty()
         {
             *guard = loaded;
         }
@@ -3374,5 +3490,131 @@ mod tests {
             .expect("BTC-USDT-SPOT in aggregated catalog");
         assert_eq!(tether_spot.coinbase.as_deref(), Some("BTC-USDT"));
         assert!(tether_spot.venue_count() >= 2);
+    }
+    fn picker_fixture_catalog(base: &str) -> AggregatedCatalog {
+        let mut grouped = BTreeMap::new();
+        let row = merge_listing(
+            &mut grouped,
+            CanonicalCryptoKey::new(base, "USDT", CryptoMarketKind::Spot),
+            2,
+            8,
+            10,
+            100,
+        );
+        let pair = format!("{base}USDT");
+        row.binance = Some((BinanceMarketKind::Spot, pair.clone()));
+        row.bybit = Some((BybitMarketKind::Spot, pair));
+        let mut catalog = AggregatedCatalog::from_instruments(grouped.into_values().collect());
+        catalog.verified_until = Some(Instant::now() + SHARED_CATALOG_TTL);
+        catalog
+    }
+
+    fn picker_search(generation: u64) -> CryptoCatalogControl {
+        CryptoCatalogControl::Search(aeris_provider_spi::SearchProviderInstruments {
+            consumer_id: 2,
+            search_generation: generation,
+            maximum_results: 20,
+            ..Default::default()
+        })
+    }
+
+    fn picker_select(symbol: &str, generation: u64) -> CryptoCatalogControl {
+        CryptoCatalogControl::Select(aeris_provider_spi::SelectProviderInstrument {
+            consumer_id: 2,
+            selection_generation: generation,
+            symbol: symbol.to_owned(),
+            ..Default::default()
+        })
+    }
+
+    fn assert_picker_answer(event: CryptoCatalogEvent, generation: u64, symbol: &str) {
+        let CryptoCatalogEvent::SearchCompleted(answer) = event else {
+            panic!("expected known listing");
+        };
+        assert_eq!(
+            (answer.search_generation, answer.provider_generation),
+            (generation, 7)
+        );
+        assert_eq!(answer.instruments[0].symbol, symbol);
+    }
+
+    fn assert_catalog_recheck(
+        send: &SyncSender<CryptoCatalogControl>,
+        recv: impl Fn() -> CryptoCatalogEvent,
+    ) {
+        send.send(picker_select("BTC-USDT-SPOT", 10))
+            .expect("obsolete selection");
+        assert!(
+            matches!(recv(), CryptoCatalogEvent::Rejected { rejection, selection: true }
+            if rejection.command_generation == 10)
+        );
+        send.send(picker_select("ETH-USDT-SPOT", 11))
+            .expect("verified selection");
+        assert!(
+            matches!(recv(), CryptoCatalogEvent::SelectionResolved { command_generation: 11, instrument, .. }
+            if instrument.provider_symbol == "ETH-USDT-SPOT" && instrument.session_generation == 7)
+        );
+    }
+
+    fn replay_catalog_wait(local: AggregatedCatalog, warm: bool) {
+        let (send, controls) = mpsc::sync_channel(4);
+        let (tx, events) = mpsc::sync_channel(4);
+        let publisher =
+            CatalogPublisher::new(tx, "crypto_agg", ProviderCoordinatorWake::for_tests());
+        let ws_gen = AtomicU64::new(7);
+        let stop = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(RwLock::new(local));
+        let (refresh, started) = mpsc::sync_channel(1);
+        let (release, hold) = mpsc::sync_channel(1);
+        send.send(picker_search(8)).expect("open dropdown");
+        if !warm {
+            send.send(picker_search(9))
+                .expect("supersede first pending search");
+        }
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                run_catalog(
+                    &aggregate_catalog_worker(&controls, &publisher, &ws_gen, &stop),
+                    &shared,
+                    move |_| {
+                        refresh.try_send(()).expect("one refresh");
+                        hold.recv_timeout(Duration::from_secs(5))
+                            .expect("release refresh");
+                        Ok(picker_fixture_catalog("ETH"))
+                    },
+                );
+            });
+            let recv = || {
+                events
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("catalog output")
+            };
+            started
+                .recv_timeout(Duration::from_secs(2))
+                .expect("refresh started");
+            if warm {
+                assert_picker_answer(recv(), 8, "BTC-USDT-SPOT");
+                release.send(()).expect("finish refresh after warm answer");
+            } else {
+                let premature = events.recv_timeout(Duration::from_millis(200));
+                release.send(()).expect("finish authoritative refresh");
+                assert!(
+                    premature.is_err(),
+                    "a cold or stale listing must stay pending"
+                );
+                assert_picker_answer(recv(), 9, "ETH-USDT-SPOT");
+                assert_catalog_recheck(&send, recv);
+            }
+            drop(send);
+        });
+    }
+
+    #[test]
+    fn aggregate_picker_answers_only_from_confirmed_catalog_without_blocking_warm_browse() {
+        replay_catalog_wait(picker_fixture_catalog("BTC"), true);
+        replay_catalog_wait(AggregatedCatalog::default(), false);
+        let mut stale = picker_fixture_catalog("BTC");
+        stale.verified_until = Some(Instant::now());
+        replay_catalog_wait(stale, false);
     }
 }
