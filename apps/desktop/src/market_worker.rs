@@ -2304,7 +2304,7 @@ mod tests {
         let catalog = LocalCommandOutcome::CatalogSwitch {
             sequence: 13,
             browser_generation: 17,
-            result: Err(SelectionError::InstrumentUnavailable),
+            result: Err(super::SelectionError::InstrumentUnavailable),
         };
         let engine = LocalCommandOutcome::EngineSelection {
             sequence: 19,
