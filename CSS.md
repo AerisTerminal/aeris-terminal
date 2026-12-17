@@ -235,6 +235,9 @@ tokens outside this block.
 
 ## 3. Typography & Text Hierarchy
 
+Desktop pages, buttons and tabs use the bundled Manrope family. Numeric readouts enable
+tabular figures. Inter remains the base font for inputs and menus.
+
 ### Font Weights — Strictly 2 Weights Only
 
 - **Regular (`400`)** — body text, paragraphs, descriptions, captions, table cells, inputs,
@@ -309,6 +312,11 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
 | `icon-sm` / `icon` / `icon-lg` | `24` / `28` / `32px` square | `0` | — | `14` / `14` / `16px` |
 
 ### Critical Button Rules
+
+- Desktop buttons with an enabled primary or secondary surface fill use a vertical gradient.
+  Blend `--text-inverse` over the fill at the top (76% light, 13% dark) and `--text-secondary`
+  at 10% at the bottom. Sidebar tool buttons use `--radius-xl`. The account and clock
+  selectors use `--radius-full`.
 
 - In Chart settings, use compact secondary pills for color values and dropdown triggers.
   Use `--radius-full`, 28px height, 8px horizontal padding and regular 12px text.

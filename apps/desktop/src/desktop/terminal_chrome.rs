@@ -827,7 +827,7 @@ pub(super) fn panel_sidebar(
     };
     let editor_terminal = terminal.clone();
     let study_editor_toggle = Button::new("study_editor_rail_toggle", theme)
-        .variant(ButtonVariant::Ghost)
+        .tool_tile()
         .button_size(ButtonSize::Default)
         .icon(header_icon(HugeIcon::CodeSquare))
         .aria_label(tr!(panels::STUDY_EDITOR))
@@ -883,7 +883,7 @@ fn notifications_bell(
         .flex_none()
         .child(
             Button::new("notifications_bell", theme)
-                .variant(ButtonVariant::Ghost)
+                .tool_tile()
                 .button_size(ButtonSize::Default)
                 .icon(header_icon(HugeIcon::Notification))
                 .aria_label(tr!(panels::NOTIFICATIONS))
@@ -975,7 +975,7 @@ fn sidebar_toggle(
 ) -> AnyElement {
     let toggle = state.toggle;
     Button::new(state.id, theme)
-        .variant(ButtonVariant::Ghost)
+        .tool_tile()
         .button_size(ButtonSize::Default)
         .icon(header_icon(state.icon))
         .aria_label(state.tooltip)
@@ -1743,7 +1743,8 @@ pub(super) fn time_zone_selector(
     let open_app = app.clone();
     let bounds_app = app;
     let button = Button::new("time_zone_selector", theme)
-        .variant(ButtonVariant::Ghost)
+        .tool_tile()
+        .pill()
         .button_size(ButtonSize::Lg)
         .label(clock)
         .tabular_numerals()
@@ -1798,7 +1799,8 @@ fn accounts_selector(
     let open_app = app.clone();
     let bounds_app = app;
     let button = Button::new("accounts_selector", theme)
-        .variant(ButtonVariant::Ghost)
+        .tool_tile()
+        .pill()
         .button_size(ButtonSize::Lg)
         .icon(header_icon(HugeIcon::User))
         .label(account_label.unwrap_or_else(|| tr!(shell::ACCOUNTS).to_string()))

@@ -24,9 +24,7 @@
 
 use std::{rc::Rc, sync::Arc};
 
-use aeris_design_system::{
-    AerisTheme, RadiusToken, ThemeColor, TypographyRole, platform_font_family,
-};
+use aeris_design_system::{AerisTheme, RadiusToken, ThemeColor, TypographyRole};
 use gpui::{
     AnyElement, App, ClickEvent, ElementId, InteractiveElement, Interactivity, IntoElement,
     MouseButton, ParentElement, Pixels, Point, RenderOnce, SharedString, StyleRefinement, Styled,
@@ -339,6 +337,7 @@ impl ButtonFlags {
     const SKIP_TAB_STOP: u16 = 1 << 8;
     const TEXT_TOGGLE: u16 = 1 << 9;
     const TABULAR_NUMERALS: u16 = 1 << 10;
+    const TOOL_TILE: u16 = 1 << 11;
     const ON_SECONDARY_SURFACE: u16 = 1 << 12;
 
     const fn has(self, flag: u16) -> bool {
@@ -490,6 +489,11 @@ impl Button {
     pub(crate) fn variant(mut self, variant: ButtonVariant) -> Self {
         self.variant = variant;
         self
+    }
+
+    pub(crate) fn tool_tile(mut self) -> Self {
+        self.flags.set(ButtonFlags::TOOL_TILE, true);
+        self.variant(ButtonVariant::Default)
     }
 
     pub(crate) fn button_size(mut self, size: ButtonSize) -> Self {
@@ -692,6 +696,8 @@ impl Button {
     fn radius(&self) -> Pixels {
         let token = if self.flags.has(ButtonFlags::PILL) {
             RadiusToken::Full
+        } else if self.flags.has(ButtonFlags::TOOL_TILE) {
+            RadiusToken::Xl
         } else {
             self.size.radius()
         };
@@ -822,7 +828,7 @@ fn style_frame(
         .gap(design_rems(size.logical_gap()))
         .h(design_rems(size.logical_height()))
         .rounded(radius)
-        .font_family(platform_font_family())
+        .font_family(super::finish::label_family())
         .font_weight(platform_font_weight(TypographyRole::Emphasis))
         .map(|button| {
             if size.dense_text() {
@@ -886,7 +892,15 @@ fn paint_states(
     button
         .group(BUTTON_GROUP)
         .when_some(resolved.opacity, Styled::opacity)
-        .when_some(resolved.fill, |button, fill| button.bg(gpui_color(fill)))
+        .when_some(resolved.fill, |button, fill| {
+            if accepts_input
+                && (fill == theme.colors.surface_primary || fill == theme.colors.surface_secondary)
+            {
+                button.bg(super::finish::key(theme, fill))
+            } else {
+                button.bg(gpui_color(fill))
+            }
+        })
         .text_color(gpui_color(resolved.foreground))
         .border(border_width)
         .border_color(

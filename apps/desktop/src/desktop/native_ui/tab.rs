@@ -4,9 +4,7 @@
 //! [`Tab::sidebar`] is the vertical section navigation of settings panels. Callers add only
 //! layout and spacing, never colors, borders or radii.
 
-use aeris_design_system::{
-    AerisTheme, RadiusToken, ThemeColor, TypographyRole, platform_font_family,
-};
+use aeris_design_system::{AerisTheme, RadiusToken, ThemeColor, TypographyRole};
 use gpui::{
     AnyElement, App, Bounds, Div, ElementId, InteractiveElement, Interactivity, IntoElement,
     Orientation, ParentElement, PathBuilder, Pixels, RenderOnce, SharedString, Stateful,
@@ -371,7 +369,7 @@ impl RenderOnce for Tab {
             .occlude()
             .role(gpui::Role::Tab)
             .aria_selected(selected)
-            .font_family(platform_font_family())
+            .font_family(super::finish::label_family())
             .font_weight(platform_font_weight(TypographyRole::Emphasis))
             .cursor_pointer();
         let border_width = platform_border_width(&self.theme);

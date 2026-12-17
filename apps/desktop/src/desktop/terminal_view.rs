@@ -549,7 +549,7 @@ impl TerminalApp {
             .size_full()
             .bg(gpui_color(background))
             .text_color(gpui_color(self.theme.colors.text_primary))
-            .font_family(aeris_design_system::platform_font_family())
+            .font_family(native_ui::finish::label_family())
             .font_weight(platform_font_weight(TypographyRole::Normal))
     }
 
@@ -1363,7 +1363,7 @@ fn measure_tab_text(window: &Window, text: &str, size_rems: f32, numeric: bool) 
     let mut font = gpui::font(if numeric {
         aeris_design_system::platform_numeric_font_family()
     } else {
-        aeris_design_system::platform_font_family()
+        native_ui::finish::label_family()
     });
     font.weight = platform_font_weight(TypographyRole::Emphasis);
     if numeric {

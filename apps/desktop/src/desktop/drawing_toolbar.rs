@@ -1571,8 +1571,8 @@ pub(super) fn drawing_toolbar_button(
     selected: bool,
 ) -> Button {
     Button::new(id, theme)
-        .variant(ButtonVariant::Ghost)
         .button_size(ButtonSize::Lg)
+        .tool_tile()
         .icon(icon.with_size(px(icon_size)))
         .aria_label(label)
         .selected(selected)
