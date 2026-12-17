@@ -2293,9 +2293,6 @@ mod tests {
                     .is_some()
             );
             assert_ne!(attribution.market_data_label, "");
-            assert!(
-                super::assets::AttributionMark::for_key(attribution.powered_by_mark_key).is_some()
-            );
             assert!(attribution_for_session(presentations, ProviderId(public.id), state).is_none());
         }
         for state in [
@@ -2351,13 +2348,14 @@ mod tests {
     fn assert_attribution_assets(
         attributed: &aeris_market_runtime::ProviderPresentationDescriptor,
     ) {
-        let logo = super::assets::ExchangeLogo::for_logo_key(
-            attributed
-                .attribution
-                .expect("attributed.attribution should be present")
-                .market_data_logo_key,
-        )
-        .expect("super::assets::ExchangeLogo::for_logo_key should be present");
+        let key = attributed
+            .attribution
+            .expect("attributed.attribution should be present")
+            .market_data_logo_key;
+        let logo = super::assets::ExchangeLogo::for_logo_key(key)
+            .expect("provider logo should be present");
+        let marks = super::assets::AttributionMark::for_provider_logo_key(key);
+        assert_ne!(marks.len(), 0);
         assert!(
             gpui::AssetSource::load(&super::assets::AerisAssets, &logo.path())
                 .expect("gpui::AssetSource::load should succeed")
@@ -2367,19 +2365,15 @@ mod tests {
             aeris_design_system::ThemeMode::Light,
             aeris_design_system::ThemeMode::Dark,
         ] {
-            let mark = super::assets::AttributionMark::for_key(
-                attributed
-                    .attribution
-                    .expect("attributed.attribution should be present")
-                    .powered_by_mark_key,
-            )
-            .expect("super::assets::AttributionMark::for_key should be present");
-            for density in super::assets::MarkDensity::ALL {
-                assert!(
-                    gpui::AssetSource::load(&super::assets::AerisAssets, &mark.path(mode, density))
-                        .expect("gpui::AssetSource::load should succeed")
-                        .is_some()
-                );
+            for mark in marks {
+                for density in super::assets::MarkDensity::ALL {
+                    let path = mark.path(mode, density);
+                    assert!(
+                        gpui::AssetSource::load(&super::assets::AerisAssets, &path)
+                            .expect("gpui::AssetSource::load should succeed")
+                            .is_some()
+                    );
+                }
             }
         }
     }

@@ -593,7 +593,7 @@ impl TerminalApp {
                 &self.theme,
             ))
             .children(frameless_reveal_zone)
-            .children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
+            .children(self.platform_menu_overlay(terminal, window.viewport_size()))
             .children(self.app_navigation_overlay(terminal, window.viewport_size()))
             .children(self.keyboard_shortcuts_layer(terminal))
             .children(self.market_recording_layer(terminal, cx))
@@ -626,7 +626,7 @@ impl TerminalApp {
                 &self.theme,
             ))
             .children(frameless_reveal_zone)
-            .children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
+            .children(self.platform_menu_overlay(terminal, window.viewport_size()))
             .children(self.app_navigation_overlay(terminal, window.viewport_size()))
             .children(self.keyboard_shortcuts_layer(terminal))
             .children(self.market_recording_layer(terminal, cx))
@@ -697,7 +697,7 @@ impl TerminalApp {
             .children(context_menu)
             .children(settings_menu)
             .children(drawing_tool_menu)
-            .children(self.platform_menu_overlay(terminal, window.viewport_size(), cx))
+            .children(self.platform_menu_overlay(terminal, window.viewport_size()))
             .children(self.app_navigation_overlay(terminal, window.viewport_size()))
             .when(!fullscreen, |root| {
                 root.children(self.notifications_overlay(terminal, window.viewport_size(), cx))
