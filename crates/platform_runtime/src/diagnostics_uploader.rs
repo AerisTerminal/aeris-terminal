@@ -249,11 +249,12 @@ impl IncidentThrottle {
         {
             return;
         }
-        let (duration_ms, log_tail) = match incident.kind {
-            aeris_observability::DiagnosticIncidentKind::FeedRecovered { duration_ms } => {
+        let (duration_ms, log_tail) =
+            if let aeris_observability::DiagnosticIncidentKind::FeedRecovered { duration_ms } =
+                incident.kind
+            {
                 (Some(duration_ms), String::new())
-            }
-            _ => {
+            } else {
                 if !flush_diagnostics() {
                     diagnostic!("Aeris diagnostics log could not flush before incident capture");
                 }
@@ -261,8 +262,7 @@ impl IncidentThrottle {
                     None,
                     read_redacted_log_tail(&config.log_path, MAX_LOG_TAIL_BYTES),
                 )
-            }
-        };
+            };
         let report_id = hash_id(&format!(
             "incident:{session_id}:{}:{}:{}",
             incident.provider,
@@ -565,6 +565,29 @@ mod tests {
         (dir, log_path)
     }
 
+    fn assert_uploaded_reports(payloads: &[String]) {
+        assert_eq!(payloads.len(), 3);
+        let recovery: serde_json::Value =
+            serde_json::from_str(&payloads[2]).expect("recovery json");
+        assert_eq!(recovery["incident_type"], "feed_recovered");
+        assert_eq!(recovery["duration_ms"], 1420);
+        assert_eq!(recovery["log_tail"], "");
+        assert_eq!(recovery["provider"], "binance");
+        assert_eq!(recovery["generation"], 4);
+        let crash_json: serde_json::Value = serde_json::from_str(&payloads[0]).expect("crash json");
+        assert_eq!(crash_json["kind"], "crash");
+        assert_eq!(crash_json["timestamp_unix_ms"], 1_700_000_000_123_u64);
+        assert!(!payloads[0].contains("devraj"));
+        assert!(payloads[0].contains("<USER_HOME>"));
+
+        let incident_json: serde_json::Value =
+            serde_json::from_str(&payloads[1]).expect("incident json");
+        assert_eq!(incident_json["kind"], "feed_incident");
+        assert_eq!(incident_json["provider"], "crypto_agg");
+        assert_eq!(incident_json["incident_type"], "feed_recovering");
+        assert_eq!(incident_json["generation"], 3);
+    }
+
     #[test]
     fn uploader_ships_pending_crashes_once_and_debounces_runtime_incidents() {
         let (dir, log_path) = setup_uploader_fixture();
@@ -617,28 +640,11 @@ mod tests {
         let _ = server.join();
 
         let payloads = received.lock().expect("received payloads mutex locks");
-        assert_eq!(payloads.len(), 3);
-        let recovery: serde_json::Value = serde_json::from_str(&payloads[2]).unwrap();
-        assert_eq!(recovery["incident_type"], "feed_recovered");
-        assert_eq!(recovery["duration_ms"], 1420);
-        assert_eq!(recovery["log_tail"], "");
-        assert_eq!(recovery["provider"], "binance");
+        assert_uploaded_reports(&payloads);
         for payload in payloads.iter() {
             assert!(!payload.contains("feed_recovery_succeeded"));
             assert!(!payload.contains("3820"));
         }
-        let crash_json: serde_json::Value = serde_json::from_str(&payloads[0]).expect("crash json");
-        assert_eq!(crash_json["kind"], "crash");
-        assert_eq!(crash_json["timestamp_unix_ms"], 1_700_000_000_123_u64);
-        assert!(!payloads[0].contains("devraj"));
-        assert!(payloads[0].contains("<USER_HOME>"));
-
-        let incident_json: serde_json::Value =
-            serde_json::from_str(&payloads[1]).expect("incident json");
-        assert_eq!(incident_json["kind"], "feed_incident");
-        assert_eq!(incident_json["provider"], "crypto_agg");
-        assert_eq!(incident_json["incident_type"], "feed_recovering");
-        assert_eq!(incident_json["generation"], 3);
 
         // Verify crash filename was recorded as shipped so a restart won't re-upload it.
         let shipped = load_shipped_crashes(&dir.join(SHIPPED_STATE_FILE));

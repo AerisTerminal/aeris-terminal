@@ -1702,11 +1702,11 @@ mod tests {
                 .filter(|i| i.provider == "binance")
                 .collect::<Vec<_>>()
         };
-        assert!(recovered().is_empty());
+        assert_eq!(recovered(), []);
         let mut invalid = bar_at(1, 1);
         invalid.high = 0;
         assert!(live.accept_bar(invalid).is_err());
-        assert!(recovered().is_empty());
+        assert_eq!(recovered(), []);
         live.accept_bar(bar_at(1, 1)).expect("current candle");
         live.accept_bar(bar_at(2, 2)).expect("following candle");
         let reports = recovered();
