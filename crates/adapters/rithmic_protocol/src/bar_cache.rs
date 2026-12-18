@@ -1,21 +1,21 @@
 //! Bounded in-memory and on-disk cache for completed Rithmic historical OHLCV bars.
 //!
-//! Completed candles strictly before the current forming boundary are immutable.
-//! Caching them per `(exchange, symbol, interval_seconds)` lets restarts,
-//! timeframe switches, and symbol switches fetch only the tiny uncovered tail
-//! from `HISTORY_PLANT` instead of re-downloading thousands of bars every time.
+//! Closed rows and the half-open intervals verified by completed replays
+//! share one atomic file. An interval may contain no trades at all.
 
 use aeris_market_data::MarketBar;
 use aeris_observability::diagnostic;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs,
     io::Write,
+    ops::Range,
     path::{Path, PathBuf},
 };
 
-const CACHE_MAGIC: &[u8; 8] = b"AXRBR001";
-const HEADER_BYTES: usize = 8 + 4 + 1 + 1 + 2 + 8 + 8 + 4;
+const CACHE_MAGIC: &[u8; 8] = b"AXRBR002";
+const HEADER_BYTES: usize = 8 + 4 + 1 + 1 + 2 + 4;
 const RECORD_BYTES: usize = 8 * 7;
 /// Maximum closed bars retained per `(exchange, symbol, interval)` series.
 pub const MAXIMUM_CACHED_BARS_PER_SERIES: usize = 2_000;
@@ -30,15 +30,12 @@ pub struct SeriesBarCache {
     pub interval_seconds: u32,
     pub price_scale: u8,
     pub quantity_scale: u8,
-    /// Earliest and latest closed bar timestamps (Unix seconds) covered.
-    pub covered_start_seconds: i64,
-    pub covered_end_seconds: i64,
+    /// Sorted, disjoint half-open ranges of closed buckets in Unix nanoseconds.
+    pub verified_spans: Vec<Range<i64>>,
     pub bars: Vec<MarketBar>,
 }
 
 impl SeriesBarCache {
-    /// Returns true when this cache has matching scale/interval metadata and at
-    /// least one bar.
     #[must_use]
     pub fn matches_scales(
         &self,
@@ -49,32 +46,46 @@ impl SeriesBarCache {
         self.interval_seconds == interval_seconds
             && self.price_scale == price_scale
             && self.quantity_scale == quantity_scale
-            && !self.bars.is_empty()
-            && self.covered_start_seconds > 0
-            && self.covered_end_seconds >= self.covered_start_seconds
+            && !self.verified_spans.is_empty()
     }
 
-    /// Merges newly fetched closed bars, deduplicating by exchange timestamp
-    /// (keeping the incoming bar on collisions) and capping to the newest
-    /// [`MAXIMUM_CACHED_BARS_PER_SERIES`] bars.
-    pub fn merge(&mut self, incoming: &[MarketBar]) {
-        let mut by_timestamp = BTreeMap::<i64, MarketBar>::new();
-        for bar in &self.bars {
-            by_timestamp.insert(bar.exchange_timestamp_unix_nanos, *bar);
+    fn replace(&mut self, range: Range<i64>, incoming: &[MarketBar]) {
+        self.bars
+            .retain(|bar| !range.contains(&bar.exchange_timestamp_unix_nanos));
+        self.bars.extend_from_slice(incoming);
+        self.bars
+            .sort_unstable_by_key(|bar| bar.exchange_timestamp_unix_nanos);
+        let first = self.verified_spans.partition_point(|s| s.end < range.start);
+        let end = self
+            .verified_spans
+            .partition_point(|s| s.start <= range.end);
+        let mut merged = range;
+        for span in &self.verified_spans[first..end] {
+            merged.start = merged.start.min(span.start);
+            merged.end = merged.end.max(span.end);
         }
-        for bar in incoming {
-            by_timestamp.insert(bar.exchange_timestamp_unix_nanos, *bar);
+        self.verified_spans.splice(first..end, [merged]);
+
+        // Eviction must also revoke the corresponding proof of coverage.
+        let excess = self
+            .bars
+            .len()
+            .saturating_sub(MAXIMUM_CACHED_BARS_PER_SERIES);
+        if excess > 0 {
+            self.bars.drain(..excess);
+            let start = self.bars[0].exchange_timestamp_unix_nanos;
+            self.verified_spans.retain(|s| s.end > start);
+            self.verified_spans[0].start = start;
         }
-        let mut merged: Vec<MarketBar> = by_timestamp.into_values().collect();
-        if merged.len() > MAXIMUM_CACHED_BARS_PER_SERIES {
-            let excess = merged.len() - MAXIMUM_CACHED_BARS_PER_SERIES;
-            merged.drain(..excess);
+        let excess = self
+            .verified_spans
+            .len()
+            .saturating_sub(MAXIMUM_CACHED_BARS_PER_SERIES);
+        if excess > 0 {
+            self.verified_spans.drain(..excess);
+            self.bars
+                .retain(|bar| bar.exchange_timestamp_unix_nanos >= self.verified_spans[0].start);
         }
-        if let (Some(first), Some(last)) = (merged.first(), merged.last()) {
-            self.covered_start_seconds = first.exchange_timestamp_seconds;
-            self.covered_end_seconds = last.exchange_timestamp_seconds;
-        }
-        self.bars = merged;
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -85,10 +96,13 @@ impl SeriesBarCache {
         out.extend_from_slice(&self.interval_seconds.to_le_bytes());
         out.push(self.price_scale);
         out.push(self.quantity_scale);
-        out.extend_from_slice(&[0_u8; 2]);
-        out.extend_from_slice(&self.covered_start_seconds.to_le_bytes());
-        out.extend_from_slice(&self.covered_end_seconds.to_le_bytes());
+        let spans = u16::try_from(self.verified_spans.len()).expect("bounded spans");
+        out.extend_from_slice(&spans.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
+        for span in &self.verified_spans {
+            out.extend_from_slice(&span.start.to_le_bytes());
+            out.extend_from_slice(&span.end.to_le_bytes());
+        }
         for bar in self.bars.iter().take(count as usize) {
             out.extend_from_slice(&bar.exchange_timestamp_seconds.to_le_bytes());
             out.extend_from_slice(&bar.exchange_timestamp_unix_nanos.to_le_bytes());
@@ -98,6 +112,7 @@ impl SeriesBarCache {
             out.extend_from_slice(&bar.close.to_le_bytes());
             out.extend_from_slice(&bar.volume.to_le_bytes());
         }
+        out.extend_from_slice(&Sha256::digest(&out));
         out
     }
 
@@ -108,48 +123,63 @@ impl SeriesBarCache {
         let interval_seconds = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
         let price_scale = bytes[12];
         let quantity_scale = bytes[13];
-        let covered_start_seconds = i64::from_le_bytes(bytes[16..24].try_into().ok()?);
-        let covered_end_seconds = i64::from_le_bytes(bytes[24..32].try_into().ok()?);
-        let count = u32::from_le_bytes(bytes[32..36].try_into().ok()?) as usize;
-        if interval_seconds == 0 || count > MAXIMUM_CACHED_BARS_PER_SERIES {
+        let spans = usize::from(u16::from_le_bytes(bytes[14..16].try_into().ok()?));
+        let count = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+        if interval_seconds == 0 || spans == 0 || spans.max(count) > MAXIMUM_CACHED_BARS_PER_SERIES
+        {
             return None;
         }
-        let expected_len = HEADER_BYTES.checked_add(count.checked_mul(RECORD_BYTES)?)?;
-        if bytes.len() != expected_len {
+        let offset = HEADER_BYTES + spans * 16;
+        let len = offset + count * RECORD_BYTES;
+        if bytes.len() != len + 32 || Sha256::digest(&bytes[..len])[..] != bytes[len..] {
             return None;
+        }
+        let mut verified_spans: Vec<Range<i64>> = Vec::with_capacity(spans);
+        for pair in bytes[HEADER_BYTES..offset].as_chunks::<16>().0 {
+            let start = i64::from_le_bytes(pair[..8].try_into().ok()?);
+            let end = i64::from_le_bytes(pair[8..].try_into().ok()?);
+            if start >= end || verified_spans.last().is_some_and(|prev| prev.end >= start) {
+                return None;
+            }
+            verified_spans.push(start..end);
         }
         let mut bars = Vec::with_capacity(count);
-        let mut offset = HEADER_BYTES;
-        for index in 0..count {
-            let exchange_timestamp_seconds =
-                i64::from_le_bytes(bytes[offset..offset + 8].try_into().ok()?);
-            let exchange_timestamp_unix_nanos =
-                i64::from_le_bytes(bytes[offset + 8..offset + 16].try_into().ok()?);
-            let open = i64::from_le_bytes(bytes[offset + 16..offset + 24].try_into().ok()?);
-            let high = i64::from_le_bytes(bytes[offset + 24..offset + 32].try_into().ok()?);
-            let low = i64::from_le_bytes(bytes[offset + 32..offset + 40].try_into().ok()?);
-            let close = i64::from_le_bytes(bytes[offset + 40..offset + 48].try_into().ok()?);
-            let volume = i64::from_le_bytes(bytes[offset + 48..offset + 56].try_into().ok()?);
+        for (index, record) in bytes[offset..len]
+            .as_chunks::<RECORD_BYTES>()
+            .0
+            .iter()
+            .enumerate()
+        {
+            let fields = record.as_chunks::<8>().0;
             let bar = MarketBar {
                 source_sequence: u64::try_from(index).ok()?.checked_add(1)?,
-                exchange_timestamp_seconds,
-                exchange_timestamp_unix_nanos,
-                open,
-                high,
-                low,
-                close,
-                volume,
+                exchange_timestamp_seconds: i64::from_le_bytes(fields[0]),
+                exchange_timestamp_unix_nanos: i64::from_le_bytes(fields[1]),
+                open: i64::from_le_bytes(fields[2]),
+                high: i64::from_le_bytes(fields[3]),
+                low: i64::from_le_bytes(fields[4]),
+                close: i64::from_le_bytes(fields[5]),
+                volume: i64::from_le_bytes(fields[6]),
             };
             bar.validate().ok()?;
+            let exchange_timestamp_unix_nanos = bar.exchange_timestamp_unix_nanos;
+            let span = verified_spans.partition_point(|s| s.end <= exchange_timestamp_unix_nanos);
+            if !verified_spans
+                .get(span)?
+                .contains(&exchange_timestamp_unix_nanos)
+                || bars.last().is_some_and(|prev: &MarketBar| {
+                    prev.exchange_timestamp_unix_nanos >= exchange_timestamp_unix_nanos
+                })
+            {
+                return None;
+            }
             bars.push(bar);
-            offset += RECORD_BYTES;
         }
         Some(Self {
             interval_seconds,
             price_scale,
             quantity_scale,
-            covered_start_seconds,
-            covered_end_seconds,
+            verified_spans,
             bars,
         })
     }
@@ -205,43 +235,48 @@ impl RithmicBarCache {
             .filter(|cache| cache.matches_scales(interval_seconds, price_scale, quantity_scale))
     }
 
-    /// Merges closed bars into the cache and atomically persists to disk.
-    pub fn store_closed(
+    /// Replace all closed buckets of a completed replay, including omissions.
+    pub(crate) fn store_closed(
         &mut self,
         instrument: (&str, &str),
         interval_seconds: u32,
         scales: (u8, u8),
         closed_bars: &[MarketBar],
-        replace: Option<std::ops::Range<i64>>,
+        verified: Range<i64>,
     ) {
         let (price_scale, quantity_scale) = scales;
         let (exchange, symbol) = instrument;
-        if replace.is_some() {
-            self.get(exchange, symbol, interval_seconds, scales);
-        } else if closed_bars.is_empty() {
+        let width = i64::from(interval_seconds) * 1_000_000_000;
+        if width == 0
+            || verified.is_empty()
+            || verified.start.rem_euclid(width) != 0
+            || verified.end.rem_euclid(width) != 0
+            || closed_bars.windows(2).any(|pair| {
+                pair[0].exchange_timestamp_unix_nanos >= pair[1].exchange_timestamp_unix_nanos
+            })
+            || closed_bars.iter().any(|bar| {
+                bar.validate().is_err()
+                    || bar.exchange_timestamp_unix_nanos.rem_euclid(width) != 0
+                    || !verified.contains(&bar.exchange_timestamp_unix_nanos)
+            })
+        {
             return;
         }
-        let key = (exchange.to_string(), symbol.to_string(), interval_seconds);
         let mut entry = self
-            .entries
-            .remove(&key)
-            .filter(|cache| cache.matches_scales(interval_seconds, price_scale, quantity_scale))
+            .get(exchange, symbol, interval_seconds, scales)
+            .cloned()
             .unwrap_or_else(|| SeriesBarCache {
                 interval_seconds,
                 price_scale,
                 quantity_scale,
-                covered_start_seconds: 0,
-                covered_end_seconds: 0,
-                bars: Vec::new(),
+                ..Default::default()
             });
-        if let Some(range) = replace {
-            entry
-                .bars
-                .retain(|bar| !range.contains(&bar.exchange_timestamp_unix_nanos));
-        }
-        entry.merge(closed_bars);
+        entry.replace(verified, closed_bars);
+        let key = (exchange.to_string(), symbol.to_string(), interval_seconds);
         if let Some(path) = self.file_path(exchange, symbol, interval_seconds) {
-            write_cache_file(&path, &entry);
+            if !write_cache_file(&path, &entry) {
+                return;
+            }
             if let Some(dir) = &self.directory {
                 prune_old_cache_files(dir, MAXIMUM_DISK_FILES);
             }
@@ -299,13 +334,13 @@ fn load_cache_file(path: &Path) -> Option<SeriesBarCache> {
     SeriesBarCache::decode(&bytes)
 }
 
-fn write_cache_file(path: &Path, cache: &SeriesBarCache) {
+fn write_cache_file(path: &Path, cache: &SeriesBarCache) -> bool {
     let Some(parent) = path.parent() else {
-        return;
+        return false;
     };
     if let Err(error) = fs::create_dir_all(parent) {
         diagnostic!("Aeris Rithmic bar cache mkdir failed: {error}");
-        return;
+        return false;
     }
     let temp = path.with_extension("rbar.tmp");
     let encoded = cache.encode();
@@ -315,14 +350,16 @@ fn write_cache_file(path: &Path, cache: &SeriesBarCache) {
         if fs::remove_file(&temp).is_err() {
             // Best-effort cleanup of temp file.
         }
-        return;
+        return false;
     }
     if let Err(error) = aeris_platform_runtime::replace_file_atomically(&temp, path) {
         diagnostic!("Aeris Rithmic bar cache commit failed: {error}");
         if fs::remove_file(&temp).is_err() {
             // Best-effort cleanup of temp file.
         }
+        return false;
     }
+    true
 }
 
 fn prune_old_cache_files(dir: &Path, limit: usize) {
@@ -379,31 +416,46 @@ mod tests {
         }
         let mut cache = RithmicBarCache::with_directory(Some(dir.clone()));
         let first = vec![sample_bar(600, 10_000), sample_bar(660, 10_100)];
-        cache.store_closed(("CME", "NQZ6"), 60, (2, 0), &first, None);
+        cache.store_closed(
+            ("CME", "NQZ6"),
+            60,
+            (2, 0),
+            &first,
+            600_000_000_000..720_000_000_000,
+        );
 
         let mut reloaded = RithmicBarCache::with_directory(Some(dir.clone()));
         let hit = reloaded
             .get("CME", "NQZ6", 60, (2, 0))
             .expect("disk cache hit");
         assert_eq!(hit.bars.len(), 2);
-        assert_eq!(hit.covered_start_seconds, 600);
-        assert_eq!(hit.covered_end_seconds, 660);
+        assert_eq!(
+            hit.verified_spans.as_slice(),
+            std::slice::from_ref(&(600_000_000_000..720_000_000_000))
+        );
 
         let tail = vec![sample_bar(660, 10_150), sample_bar(720, 10_200)];
-        reloaded.store_closed(("CME", "NQZ6"), 60, (2, 0), &tail, None);
+        reloaded.store_closed(
+            ("CME", "NQZ6"),
+            60,
+            (2, 0),
+            &tail,
+            660_000_000_000..780_000_000_000,
+        );
         let updated = reloaded
             .get("CME", "NQZ6", 60, (2, 0))
             .expect("updated hit");
         assert_eq!(updated.bars.len(), 3);
         assert_eq!(updated.bars[1].close, 10_150);
-        assert_eq!(updated.covered_end_seconds, 720);
+        assert_eq!(updated.verified_spans.len(), 1);
+        assert_eq!(updated.verified_spans[0], 600_000_000_000..780_000_000_000);
 
         reloaded.store_closed(
             ("CME", "NQZ6"),
             60,
             (2, 0),
             &[],
-            Some(660_000_000_000..720_000_000_000),
+            660_000_000_000..720_000_000_000,
         );
         let mut repaired = RithmicBarCache::with_directory(Some(dir.clone()));
         let bars = &repaired
@@ -427,6 +479,45 @@ mod tests {
         if fs::remove_dir_all(&dir).is_err() {
             // Best-effort cleanup.
         }
+    }
+
+    #[test]
+    fn verified_span_rejects_legacy_timestamp_bounds() {
+        let dir = std::env::temp_dir().join(format!("aeris-v1-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("fixture directory");
+        let mut bytes = b"AXRBR001".to_vec();
+        bytes.extend_from_slice(&60_u32.to_le_bytes());
+        bytes.extend_from_slice(&[2, 0, 0, 0]);
+        bytes.extend_from_slice(&600_i64.to_le_bytes().repeat(2));
+        bytes.extend_from_slice(&1_u32.to_le_bytes());
+        for field in [600_i64, 600_000_000_000, 100, 110, 90, 105, 3] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        fs::write(dir.join("CME_NQZ6_60s.rbar"), bytes).expect("legacy disk image");
+        let mut cache = RithmicBarCache::with_directory(Some(dir.clone()));
+        let hit = cache.get("CME", "NQZ6", 60, (2, 0));
+        fs::remove_dir_all(dir).expect("clean fixture");
+        assert!(hit.is_none(), "legacy bars lack replay evidence");
+    }
+
+    #[test]
+    fn verified_span_empty_replay_survives_restart() {
+        let dir = std::env::temp_dir().join(format!("aeris-empty-{}", std::process::id()));
+        let mut cache = RithmicBarCache::with_directory(Some(dir.clone()));
+        cache.store_closed(
+            ("CME", "NQZ6"),
+            60,
+            (2, 0),
+            &[],
+            600_000_000_000..720_000_000_000,
+        );
+        drop(cache);
+        let mut reopened = RithmicBarCache::with_directory(Some(dir.clone()));
+        let entry = reopened.get("CME", "NQZ6", 60, (2, 0));
+        fs::remove_dir_all(dir).expect("clean fixture");
+        let entry = entry.expect("confirmed empty replay");
+        assert_eq!(entry.bars.len(), 0);
+        assert_eq!(entry.verified_spans[0], 600_000_000_000..720_000_000_000);
     }
 
     #[test]

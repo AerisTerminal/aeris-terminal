@@ -88,20 +88,29 @@ fn plan(interval: ChartInterval) -> PreparedHistoryPlan {
 }
 
 fn switched_cache(control: &[MarketBar]) -> RithmicHistoryClient {
-    let mut cache = RithmicBarCache::with_directory(None);
-    let incomplete = control
-        .iter()
-        .copied()
-        .filter(|bar| bar.exchange_timestamp_seconds != i64::from(MISSING_OPEN))
-        .collect::<Vec<_>>();
+    let request = plan(ChartInterval::Minute1);
     let instrument = installed(1);
-    cache.store_closed(
-        (&instrument.venue_id, &instrument.provider_symbol),
-        60,
-        (2, 0),
-        &incomplete,
-        None,
-    );
+    let mut cache = RithmicBarCache::with_directory(None);
+    let hole = i64::from(MISSING_OPEN) * NANOS_PER_SECOND;
+    let split = control.partition_point(|bar| bar.exchange_timestamp_unix_nanos < hole);
+    for (bars, range) in [
+        (
+            &control[..split],
+            request.replay.range.start_unix_nanos..hole,
+        ),
+        (
+            &control[split + 1..],
+            hole + 60 * NANOS_PER_SECOND..request.replay.range.end_unix_nanos,
+        ),
+    ] {
+        cache.store_closed(
+            (&instrument.venue_id, &instrument.provider_symbol),
+            60,
+            (2, 0),
+            bars,
+            range,
+        );
+    }
     let mut client = RithmicHistoryClient::new(RithmicLoginRevision::default());
     client.bar_cache = Some(cache);
     client
@@ -142,7 +151,7 @@ fn timeframe_return_repairs_missing_bar_but_keeps_cme_maintenance_close() {
 }
 
 #[test]
-fn quiet_recent_cme_intervals_cannot_starve_an_older_hole_across_switches() {
+fn verified_span_skips_quiet_minutes_but_fetches_the_unverified_hole() {
     let mut fixture = CmeHistoryFixture {
         quiet_opens: [81, 92, 103, 114].map(|minute| SESSION_CLOSE + 60 * minute),
         ..Default::default()
@@ -152,7 +161,7 @@ fn quiet_recent_cme_intervals_cannot_starve_an_older_hole_across_switches() {
         .expect("uninterrupted history");
     let mut client = switched_cache(&control);
     let mut returned_bars = Vec::new();
-    for _ in 0..2 {
+    for expected in [2, 1] {
         collect_replay(&mut fixture, &plan(ChartInterval::Minute5), None, &stop)
             .expect("switch away");
         fixture.requests.clear();
@@ -160,14 +169,16 @@ fn quiet_recent_cme_intervals_cannot_starve_an_older_hole_across_switches() {
         let prefix = client.cached_prefix(&mut returned, 60);
         (returned_bars, _, _) =
             collect_replay(&mut fixture, &returned, prefix.as_deref(), &stop).expect("switch back");
-        assert!(fixture.requests.len() <= 1 + MAXIMUM_CACHE_REPAIR_RANGES);
-        let instrument = installed(1);
-        client.bar_cache.as_mut().expect("cached").store_closed(
-            (&instrument.venue_id, &instrument.provider_symbol),
+        assert_eq!(
+            fixture.requests.len(),
+            expected,
+            "only the overlap and outstanding holes"
+        );
+        returned.store_completed(
+            client.bar_cache.as_mut().expect("cached"),
             60,
-            (2, 0),
             &returned_bars,
-            None,
+            false,
         );
     }
     assert_eq!(

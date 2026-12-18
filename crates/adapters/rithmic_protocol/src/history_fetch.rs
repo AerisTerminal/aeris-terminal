@@ -19,7 +19,6 @@ use crate::{
     collect_rithmic_session_history, collect_rithmic_trade_history, rithmic_chart_aggregation,
     tick_cache::{CachedTick, MAXIMUM_CACHED_TICKS_PER_SYMBOL, RithmicTickCache},
 };
-use aeris_instruments::calendar::ExchangeCalendar;
 use aeris_market_data::{
     BarPeriod, BarSeriesKey, ChartAggregation, ChartInterval, EventMetadata, MarketBar,
     MarketTrade, QualifiedTimestamp, RithmicChartAggregation, RithmicDailyAggregation,
@@ -218,7 +217,9 @@ impl RithmicHistoryClient {
         }
         let mut plan = prepare_history_plan(series, provider_generation, installed, window)
             .map_err(|error| error.0)?;
-        let repair = plan.live_repair(window.range.filter(|_| current))?;
+        let login = self.login.current();
+        let repair = window.range.filter(|_| current);
+        plan.live_repair(repair)?;
         let cache_key = cacheable_fixed_interval_seconds(plan.interval, current);
         let cache_started = Instant::now();
         let cached_bars = cache_key
@@ -229,6 +230,9 @@ impl RithmicHistoryClient {
         let (bars, forming, handoff_boundary_unix_nanos) = self
             .fetch_replay_with_warm(&plan, cached_bars.as_deref(), provider_generation, stop)
             .map_err(|error| error.0)?;
+        if stop.load(Ordering::Acquire) || self.login.current() != login {
+            return Err("Rithmic history request was retired".into());
+        }
         let history_resolved_ms = started.elapsed().as_millis();
         if let Some(interval_seconds) = cache_key {
             aeris_observability::diagnostic!(
@@ -247,24 +251,10 @@ impl RithmicHistoryClient {
                 history_req_sent_ms,
                 history_resolved_ms
             );
-            if (!bars.is_empty() || repair.is_some()) && !stop.load(Ordering::Acquire) {
-                let cache = self
-                    .bar_cache
-                    .get_or_insert_with(RithmicBarCache::default_disk_backed);
-                cache.store_closed(
-                    (
-                        &plan.instrument.descriptor.venue_id,
-                        &plan.instrument.descriptor.provider_symbol,
-                    ),
-                    interval_seconds,
-                    (
-                        plan.instrument.descriptor.price_scale,
-                        plan.instrument.descriptor.quantity_scale,
-                    ),
-                    &bars,
-                    repair,
-                );
-            }
+            let cache = self
+                .bar_cache
+                .get_or_insert_with(RithmicBarCache::default_disk_backed);
+            plan.store_completed(cache, interval_seconds, &bars, forming.is_some());
         }
         Ok(history_snapshot(
             &plan.instrument,
@@ -294,19 +284,17 @@ impl RithmicHistoryClient {
         let tail = build_bar_cache_tail_envelope(
             plan.replay,
             interval_seconds,
-            entry.covered_end_seconds,
-            entry.bars.len(),
-            plan.maximum_visible_bars,
+            entry.verified_spans.last()?.end,
         )?;
-        let visible_start = entry.bars.len().saturating_sub(plan.maximum_visible_bars);
+        let mut start = plan.replay.range.start_unix_nanos;
+        if entry.bars.len() >= plan.maximum_visible_bars {
+            let first = entry.bars.len() - plan.maximum_visible_bars;
+            start = start.max(entry.bars[first].exchange_timestamp_unix_nanos);
+        }
         plan.cache_repairs = cache_interior_repairs(
-            &plan.instrument.descriptor.venue_id,
+            &entry.verified_spans,
             interval_seconds,
-            &entry.bars[visible_start..],
-            HistoryRange {
-                start_unix_nanos: plan.replay.range.start_unix_nanos,
-                end_unix_nanos: tail.range.start_unix_nanos,
-            },
+            start..tail.range.start_unix_nanos,
         )?;
         plan.replay = tail;
         Some(entry.bars.clone())
@@ -800,13 +788,52 @@ struct PreparedHistoryPlan {
 }
 
 impl PreparedHistoryPlan {
-    fn live_repair(
-        &mut self,
-        window: Option<HistoryRange>,
-    ) -> Result<Option<std::ops::Range<i64>>, String> {
+    // Only called after the tail and every planned hole completed. The
+    // intervening prefix was already verified. Never certify trimmed rows.
+    fn store_completed(
+        &self,
+        cache: &mut RithmicBarCache,
+        seconds: u32,
+        bars: &[MarketBar],
+        forming: bool,
+    ) {
+        let FormingPlan::Bucket {
+            closed_before_unix_nanos: end,
+        } = self.replay.forming
+        else {
+            return;
+        };
+        let mut start = self
+            .cache_repairs
+            .first()
+            .map_or(self.replay.range.start_unix_nanos, |r| {
+                r.range.start_unix_nanos
+            });
+        if bars.len() + usize::from(forming) >= self.maximum_visible_bars {
+            let Some(first) = bars.first() else { return };
+            start = start.max(first.exchange_timestamp_unix_nanos);
+        } else if let Some(fallback) = self.replay.weekend_fallback_start_unix_nanos
+            && bars
+                .first()
+                .is_some_and(|bar| bar.exchange_timestamp_unix_nanos < start)
+        {
+            start = fallback;
+        }
+        let from = bars.partition_point(|bar| bar.exchange_timestamp_unix_nanos < start);
+        let descriptor = &self.instrument.descriptor;
+        cache.store_closed(
+            (&descriptor.venue_id, &descriptor.provider_symbol),
+            seconds,
+            (descriptor.price_scale, descriptor.quantity_scale),
+            &bars[from..],
+            start..end,
+        );
+    }
+
+    fn live_repair(&mut self, window: Option<HistoryRange>) -> Result<(), String> {
         // A current request with an explicit range is a live repair. Never use
         // the cached prefix or the closed-only viewport handoff for this replay.
-        let Some(range) = window else { return Ok(None) };
+        let Some(range) = window else { return Ok(()) };
         let ChartAggregation::FixedSeconds(seconds) = self.interval.aggregation() else {
             return Err("Expected a fixed Rithmic repair interval".into());
         };
@@ -829,7 +856,7 @@ impl PreparedHistoryPlan {
         self.replay.forming = FormingPlan::Bucket {
             closed_before_unix_nanos: closed,
         };
-        Ok(Some(range.start_unix_nanos..closed))
+        Ok(())
     }
 }
 
@@ -968,53 +995,39 @@ struct CacheRepair {
     limit: NonZeroUsize,
 }
 
-/// Repair only bounded holes bracketed by actual bars of the same CME trading
-/// day. Crossing a daily or weekend closure is not evidence of missing data;
-/// an empty replay inside a session also never implies a bar should be invented.
+/// Subtract completed replay spans, including confirmed no-trade periods.
+/// Too many holes fall back to the original bounded covering request.
 fn cache_interior_repairs(
-    venue: &str,
+    verified: &[std::ops::Range<i64>],
     interval_seconds: u32,
-    cached: &[MarketBar],
-    window: HistoryRange,
+    window: std::ops::Range<i64>,
 ) -> Option<Vec<CacheRepair>> {
-    let Some(calendar) = ExchangeCalendar::for_code(venue) else {
-        return Some(Vec::new());
-    };
     let width = i64::from(interval_seconds) * NANOS_PER_SECOND;
-    let repairs = cached
-        .windows(2)
-        .rev()
-        .filter_map(|pair| {
-            let [left, right] = pair else { return None };
-            if calendar.trading_day(left.exchange_timestamp_seconds)
-                != calendar.trading_day(right.exchange_timestamp_seconds)
-            {
-                return None;
-            }
-            let start = left.exchange_timestamp_unix_nanos.checked_add(width)?;
-            let end = right
-                .exchange_timestamp_unix_nanos
-                .min(window.end_unix_nanos);
-            if start < window.start_unix_nanos || start >= end {
-                return None;
-            }
-            let count = usize::try_from((end - start) / width)
+    let mut cursor = window.start;
+    let mut repairs = Vec::new();
+    for span in verified {
+        if cursor >= window.end {
+            break;
+        }
+        let end = span.start.min(window.end);
+        if cursor < end {
+            let count = usize::try_from((end - cursor + width - 1) / width)
                 .ok()?
                 .checked_add(4)?;
-            (count <= MAXIMUM_REPLAY_BARS).then_some(CacheRepair {
+            if count > MAXIMUM_REPLAY_BARS || repairs.len() == MAXIMUM_CACHE_REPAIR_RANGES {
+                return None;
+            }
+            repairs.push(CacheRepair {
                 range: HistoryRange {
-                    start_unix_nanos: start,
+                    start_unix_nanos: cursor,
                     end_unix_nanos: end,
                 },
                 limit: NonZeroUsize::new(count)?,
-            })
-        })
-        .take(MAXIMUM_CACHE_REPAIR_RANGES + 1)
-        .collect::<Vec<_>>();
-    // Quiet intervals can keep the same newest holes visible on every switch.
-    // If a bounded tail sweep can't cover all candidates, use the original
-    // bounded full replay rather than starving older real gaps indefinitely.
-    (repairs.len() <= MAXIMUM_CACHE_REPAIR_RANGES).then_some(repairs)
+            });
+        }
+        cursor = cursor.max(span.end);
+    }
+    (cursor >= window.end).then_some(repairs)
 }
 
 fn fetch_cache_repairs(
@@ -1128,8 +1141,11 @@ fn collect_replay(
     if let Some(cached) = cached_bars {
         fetch_cache_repairs(transport, plan, &mut bars, stop)?;
         let mut merged = BTreeMap::<i64, MarketBar>::new();
+        // A successful replay supersedes even rows absent from its response.
         for bar in cached {
-            merged.insert(bar.exchange_timestamp_unix_nanos, *bar);
+            if bar.exchange_timestamp_unix_nanos < replay.range.start_unix_nanos {
+                merged.insert(bar.exchange_timestamp_unix_nanos, *bar);
+            }
         }
         for bar in bars {
             merged.insert(bar.exchange_timestamp_unix_nanos, bar);
@@ -1654,9 +1670,7 @@ fn cacheable_fixed_interval_seconds(interval: ChartInterval, is_current: bool) -
 fn build_bar_cache_tail_envelope(
     full_replay: ReplayEnvelope,
     interval_seconds: u32,
-    covered_end_seconds: i64,
-    cached_bar_count: usize,
-    maximum_visible_bars: usize,
+    verified_end: i64,
 ) -> Option<ReplayEnvelope> {
     let FormingPlan::Bucket {
         closed_before_unix_nanos,
@@ -1664,10 +1678,7 @@ fn build_bar_cache_tail_envelope(
     else {
         return None;
     };
-    let minimum_cached_bars = (maximum_visible_bars / 2).max(64).min(maximum_visible_bars);
-    if cached_bar_count < minimum_cached_bars {
-        return None;
-    }
+    let covered_end_seconds = verified_end.div_euclid(NANOS_PER_SECOND);
     let closed_before_seconds = closed_before_unix_nanos.div_euclid(NANOS_PER_SECOND);
     let end_seconds = full_replay
         .range
@@ -1680,7 +1691,15 @@ fn build_bar_cache_tail_envelope(
         return None;
     }
     let overlap_seconds = i64::from(interval_seconds).saturating_mul(2);
-    let tail_start_seconds = covered_end_seconds.saturating_sub(overlap_seconds).max(0);
+    let tail_start_seconds = covered_end_seconds
+        .min(closed_before_seconds)
+        .saturating_sub(overlap_seconds)
+        .max(
+            full_replay
+                .range
+                .start_unix_nanos
+                .div_euclid(NANOS_PER_SECOND),
+        );
     if tail_start_seconds >= end_seconds {
         return None;
     }
@@ -2103,24 +2122,11 @@ mod tests {
         let tail = build_bar_cache_tail_envelope(
             replay,
             60,
-            i64::try_from(now_seconds - 600).expect("fixture fits i64"),
-            1_600,
-            1_600,
+            i64::try_from(now_seconds - 600).expect("fixture fits i64") * NANOS_PER_SECOND,
         )
         .expect("recent cache builds compact tail replay");
         assert!(tail.maximum_bars.get() <= 20);
         assert!(tail.weekend_fallback_start_unix_nanos.is_none());
-
-        // A shallow cache (e.g., 165 bars from a prior short session) must not
-        // short-circuit a deeper 4,000-bar request into a tail-only refresh.
-        let shallow = build_bar_cache_tail_envelope(
-            replay,
-            60,
-            i64::try_from(now_seconds - 600).expect("fixture fits i64"),
-            165,
-            4_000,
-        );
-        assert!(shallow.is_none());
     }
 
     #[test]
