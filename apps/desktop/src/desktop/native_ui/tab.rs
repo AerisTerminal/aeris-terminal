@@ -767,7 +767,7 @@ mod tests {
     #[test]
     fn shared_tabs_use_the_platform_radius_tokens() {
         assert_eq!(tab_radius(), px(9999.0));
-        assert_eq!(sidebar_tab_radius(), px(4.0));
+        assert_eq!(sidebar_tab_radius(), px(3.0));
     }
 
     #[test]
