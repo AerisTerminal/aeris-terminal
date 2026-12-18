@@ -219,7 +219,7 @@ impl RithmicHistoryTransport for FormingHistoryFixture {
             HistorySeries::Time {
                 bar_type: DecodedTimeBarType::Second,
                 period: 1,
-            } => Vec::new(),
+            } => return Err(RithmicHistoryAdapterError::IncompleteCoverage),
             _ => return Err(RithmicHistoryAdapterError::InvalidRequest),
         };
         Ok(CollectedHistory {
@@ -251,7 +251,7 @@ fn forming_fixture_plan() -> PreparedHistoryPlan {
 }
 
 #[test]
-fn replay_handoff_uses_completed_subbar_end_instead_of_partial_request_end() {
+fn replay_handoff_covers_quiet_seconds_but_excludes_the_partial_second() {
     let mut plan = forming_fixture_plan();
     let mut window = plan.replay.range;
     window.end_unix_nanos += 500_000_000;
@@ -271,7 +271,7 @@ fn replay_handoff_uses_completed_subbar_end_instead_of_partial_request_end() {
         forming.bar.exchange_timestamp_seconds,
         i64::from(FORMING_OPEN)
     );
-    assert_eq!(cutoff, i64::from(FORMING_OPEN + 1) * NANOS_PER_SECOND - 1);
+    assert_eq!(cutoff, i64::from(FORMING_OPEN + 2) * NANOS_PER_SECOND - 1);
 }
 
 #[test]

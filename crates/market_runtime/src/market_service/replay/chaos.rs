@@ -31,6 +31,7 @@ struct Plant {
     now: i64,
     initial: i64,
     fail: bool,
+    seconds: Option<bool>,
 }
 
 struct Disk(PathBuf);
@@ -57,8 +58,40 @@ fn plant(rows: Vec<MarketBar>, now: i64) -> (Disk, Plant) {
             now,
             initial: now,
             fail: false,
+            seconds: None,
         },
     )
+}
+
+fn sparse_seconds(request: HistoryCollectionRequest, minute: i64) -> CollectedHistory {
+    let bars = (0..58)
+        .filter(|s| *s != 34)
+        .map(|s| DecodedTimeBar {
+            identity: BarIdentity {
+                symbol: request.symbol.clone(),
+                exchange: request.exchange.clone(),
+            },
+            bar_type: DecodedTimeBarType::Second,
+            period: "1".into(),
+            marker_seconds: i32::try_from(minute * 60 + 1 + s).expect("marker"),
+            ohlc: Ohlc {
+                open: 28_054.25,
+                high: 28_060.75,
+                low: 28_045.75,
+                close: 28_046.,
+            },
+            trades: None,
+            volume: Some(1),
+            bid_volume: None,
+            ask_volume: None,
+        })
+        .collect();
+    CollectedHistory {
+        request,
+        bars: HistoryBars::Time(bars),
+        observed_range: None,
+        duplicate_count: 0,
+    }
 }
 
 impl RithmicHistoryTransport for Plant {
@@ -67,6 +100,18 @@ impl RithmicHistoryTransport for Plant {
         request: HistoryCollectionRequest,
     ) -> Result<CollectedHistory, RithmicHistoryAdapterError> {
         self.calls.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            request.series,
+            aeris_rithmic_protocol_adapter::HistorySeries::Time {
+                bar_type: DecodedTimeBarType::Second,
+                ..
+            }
+        ) {
+            if self.seconds != Some(true) {
+                return Err(RithmicHistoryAdapterError::IncompleteCoverage);
+            }
+            return Ok(sparse_seconds(request, self.now));
+        }
         let bars = self
             .rows
             .iter()
@@ -115,7 +160,11 @@ impl HistorySource for Plant {
             BarPeriod::time(60).expect("canonical minute")
         );
         let installed = history_instrument_from_install(r.instrument.as_ref().expect("metadata"));
-        let now = UNIX_EPOCH + Duration::from_secs(u64::try_from(self.now * 60).expect("time"));
+        let now = UNIX_EPOCH
+            + Duration::from_secs(
+                u64::try_from(self.now * 60 + if self.seconds.is_some() { 59 } else { 0 })
+                    .expect("time"),
+            );
         fixture::replay(
             self,
             self.dir.clone(),
@@ -142,7 +191,10 @@ fn oracle(start: i64, count: usize) -> Vec<MarketBar> {
 
 impl Plant {
     fn deliver(&self, b: &mut Boundary, request: HistoryRequest) -> Vec<MarketRuntimeEvent> {
-        assert_eq!(request.provider_generation.0.get(), 1);
+        assert_eq!(
+            request.provider_generation.0.get(),
+            if self.seconds.is_some() { 4 } else { 1 }
+        );
         let (tx, rx) = mpsc::sync_channel(1);
         let (out, events) = mpsc::sync_channel(2);
         tx.send(request).expect("queue");
@@ -443,4 +495,162 @@ fn canonical_paging() {
         assert_eq!(actual, expected);
         feed.check_disk("HYPERLIQUID");
     }
+}
+
+const NQ: i64 = 29_960_375; // 2026-12-18 14:35 UTC-5
+const SECOND: i64 = 1_000_000_000;
+
+#[test]
+fn reconnect_sparse_seconds_publish_each_trade() {
+    reconnect_tail(5, true);
+}
+
+#[test]
+fn reconnect_failed_seconds_publish_then_settle() {
+    for minutes in [5, 60] {
+        reconnect_tail(minutes, false);
+    }
+}
+
+fn reconnected(minutes: i64, clean: bool) -> (ReplayHarness, BarSeriesKey, Plant, Disk) {
+    let mut harness = ReplayHarness::new();
+    replace_replay_transport(&mut harness);
+    replace_replay_transport(&mut harness);
+    let b = &mut harness.boundary;
+    let mut installed = instrument();
+    installed.session_generation = 3;
+    installed.selection_generation = 2;
+    installed.provider_symbol = "NQH7".into();
+    installed.instrument_id = "instrument:rithmic:CME:NQH7".into();
+    installed.entitlement_id = "rithmic-test:CME:NQH7".into();
+    b.install(installed.clone());
+    let mut key = b.series();
+    key.instrument_id = installed.instrument_id;
+    key.entitlement_id = installed.entitlement_id;
+    key.period = BarPeriod::time(u32::try_from(minutes * 60).expect("period")).expect("fixed");
+    let start = NQ - NQ.rem_euclid(minutes);
+    let take = |h: &ReplayHarness| {
+        h.transcript
+            .lock()
+            .expect("history")
+            .history
+            .pop_front()
+            .expect("request")
+    };
+    b.demand(key.clone(), 1);
+    let seed = take(&harness);
+    assert_eq!(seed.provider_generation.0.get(), 3);
+    harness
+        .boundary
+        .complete(seed, oracle(start - minutes, 1), None);
+    replace_replay_transport(&mut harness);
+    let request = take(&harness);
+    let b = &mut harness.boundary;
+    let (disk, mut feed) = plant(
+        oracle(start - minutes, usize::try_from(2 * minutes).expect("rows")),
+        NQ,
+    );
+    feed.seconds = Some(clean);
+    feed.deliver(b, request);
+    (harness, key, feed, disk)
+}
+
+fn reconnect_tail(minutes: i64, clean: bool) {
+    let (harness, key, feed, _disk) = reconnected(minutes, clean);
+    let mut b = harness.boundary;
+    let start = NQ - NQ.rem_euclid(minutes);
+    let next = (start + minutes) * MIN;
+    let mut expected = oracle(start, 1)[0];
+    expected.source_sequence = 2;
+    expected.volume = (NQ - start) * 3 + 1;
+    if clean {
+        expected.open = 2_805_425;
+        expected.high = 2_806_075;
+        expected.low = 2_804_575;
+        expected.close = 2_804_600;
+        expected.volume = 57;
+        // A delayed print during the confirmed quiet tail is already fenced.
+        send_print(&mut b, &key, 1, NQ * MIN + 58 * SECOND, 9000);
+        assert!(
+            b.events()
+                .iter()
+                .all(|e| !matches!(e, MarketRuntimeEvent::SeriesUpdate(_)))
+        );
+    }
+    for (seq, offset, price) in [(2, 64, 2_806_200), (3, 137, 2_804_225), (4, 239, 2_803_650)] {
+        send_print(&mut b, &key, seq, NQ * MIN + offset * SECOND, price);
+        expected.high = expected.high.max(price);
+        expected.low = expected.low.min(price);
+        expected.close = price;
+        expected.volume += 3;
+        assert_eq!(published(&mut b), expected);
+    }
+    let mut opened = MarketBar {
+        source_sequence: 3,
+        exchange_timestamp_seconds: next / SECOND,
+        exchange_timestamp_unix_nanos: next,
+        open: 2_804_900,
+        high: 2_804_900,
+        low: 2_804_900,
+        close: 2_804_900,
+        volume: 3,
+    };
+    send_print(&mut b, &key, 5, next, opened.open);
+    let repair = harness
+        .transcript
+        .lock()
+        .expect("history")
+        .history
+        .pop_front();
+    if clean {
+        assert!(repair.is_none());
+        assert_eq!(published(&mut b), opened);
+    } else {
+        let rows = reset(feed.deliver(&mut b, repair.expect("reconcile")), true);
+        let mut closed = oracle(start, 1)[0];
+        closed.source_sequence = 2;
+        closed.volume = minutes * 3;
+        assert_eq!(rows[1], closed);
+        assert_eq!(rows[2], opened);
+        check_settlement(&feed, next);
+    }
+    send_print(&mut b, &key, 6, next + SECOND, 2_805_000);
+    opened.high = 2_805_000;
+    opened.close = opened.high;
+    opened.volume = 6;
+    assert_eq!(published(&mut b), opened);
+}
+
+fn check_settlement(feed: &Plant, end: i64) {
+    let mut disk = RithmicBarCache::with_directory(Some(feed.dir.clone()));
+    let closed = disk
+        .get("CME", "NQH7", 60, (2, 0))
+        .expect("reopened repaired minutes");
+    assert_eq!(closed.bars, *feed.rows);
+    assert_eq!(closed.verified_spans.last().expect("coverage").end, end);
+}
+
+fn send_print(b: &mut Boundary, key: &BarSeriesKey, seq: u64, at: i64, price: i64) {
+    let mut trade = rithmic_trade_for_series(key, seq, at);
+    trade.metadata.session_generation = 4;
+    trade.price = price;
+    trade.quantity = 3;
+    b.coordinator
+        .handle_provider_event(crate::rithmic_realtime::into_wire_provider_event(
+            RithmicRealtimeEvent::Trade(4, trade),
+        ));
+    b.advance(Duration::from_millis(250));
+}
+
+fn published(b: &mut Boundary) -> MarketBar {
+    let rows: Vec<_> = b
+        .events()
+        .into_iter()
+        .filter_map(|e| match e {
+            MarketRuntimeEvent::SeriesUpdate(u) if u.forming => Some(u.bar),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "one flushed forming update");
+    rows[0]
 }

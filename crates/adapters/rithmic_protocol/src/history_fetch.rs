@@ -1365,11 +1365,6 @@ fn split_time_bucket(
         bar.exchange_timestamp_unix_nanos == closed_before_unix_nanos && bar.validate().is_ok()
     });
     bars.truncate(closed);
-    let full_seconds_end = replay
-        .range
-        .end_unix_nanos
-        .div_euclid(NANOS_PER_SECOND)
-        .saturating_mul(NANOS_PER_SECOND);
     if closed_before_unix_nanos < replay.range.end_unix_nanos
         && !stop.load(Ordering::Acquire)
         && let Some(sequence) = bars
@@ -1382,34 +1377,26 @@ fn split_time_bucket(
             sequence,
             stop,
         )
-        && (native.is_none() || boundary == full_seconds_end.saturating_sub(1))
     {
-        return (Some(forming), boundary);
+        return (forming, boundary);
     }
-    // The native sample has no last trade marker. Retain it for display but
-    // put the covered boundary before it, so the runtime won't merge blindly.
+    // An unconfirmed native sample can track live prices provisionally,
+    // but its closed volume must be reconciled from history.
     (
         native.map(|bar| FormingBar { bar, trades: None }),
         closed_before_unix_nanos.saturating_sub(1),
     )
 }
 
-/// Rebuilds the currently forming time bar hierarchically from 1-minute and
-/// 1-second time-bar replays over `[bucket_open_unix_nanos, end_unix_nanos]`
-/// when `RequestTimeBarReplay` returned only closed bars.
-///
-/// Using sub-interval time bars instead of 1-tick replays works for every
-/// fixed timeframe (`5s`..`12h`, including `1h`/`4h`) and never hits tick
-/// volume caps on active futures (ES/NQ). Stamps the resulting bar strictly on
-/// `bucket_open_unix_nanos` and returns the exact exchange-clock end of the
-/// newest folded sub-bar as the live-handoff boundary (never local wall time).
+/// A completed replay proves coverage through the last whole second,
+/// including leading, internal and trailing seconds without prints.
 fn forming_time_bucket_hierarchical(
     transport: &mut impl RithmicHistoryTransport,
     plan: &PreparedHistoryPlan,
     bucket_open_unix_nanos: i64,
     source_sequence: u64,
     stop: &Arc<AtomicBool>,
-) -> Option<(FormingBar, i64)> {
+) -> Option<(Option<FormingBar>, i64)> {
     let instrument = &plan.instrument;
     let end_unix_nanos = plan.replay.range.end_unix_nanos;
     let ChartAggregation::FixedSeconds(interval_seconds) = plan.interval.aggregation() else {
@@ -1446,10 +1433,10 @@ fn forming_time_bucket_hierarchical(
 
     // Pass 2: cover the remaining sub-minute tail (`<= 59s`, or the full open
     // bucket for `<= 60s` timeframes) using 1-second bars.
-    if second_start_secs < end_secs
-        && end_secs - second_start_secs <= 120
-        && !stop.load(Ordering::Acquire)
-    {
+    if stop.load(Ordering::Acquire) || end_secs - second_start_secs > 120 {
+        return None;
+    }
+    if second_start_secs < end_secs {
         append_second_tail(
             transport,
             instrument,
@@ -1459,7 +1446,8 @@ fn forming_time_bucket_hierarchical(
         )?;
     }
 
-    fold_sub_bars_into_forming_bar(bucket_open_unix_nanos, source_sequence, sub_bars)
+    let end = end_secs.checked_mul(NANOS_PER_SECOND)?;
+    fold_sub_bars_into_forming_bar(bucket_open_unix_nanos, source_sequence, sub_bars, end)
 }
 
 fn append_minute_tail(
@@ -1544,28 +1532,22 @@ fn append_second_tail(
                 instrument.descriptor.venue_id,
                 instrument.descriptor.provider_symbol
             );
-            // If 1m bars already succeeded, still return them with their exact
-            // 1m handoff boundary so live/buffered ticks fill the final seconds.
+            return None;
         }
     }
     Some(())
 }
 
-/// Folds ordered `(sub_bar, sub_bar_duration_seconds)` entries into a single
-/// forming [`MarketBar`] stamped at `bucket_open_unix_nanos`, returning the
-/// exact exchange-clock end of the newest folded sub-bar as the handoff
-/// boundary.
 fn fold_sub_bars_into_forming_bar(
     bucket_open_unix_nanos: i64,
     source_sequence: u64,
-    mut sub_bars: Vec<(MarketBar, i64)>,
-) -> Option<(FormingBar, i64)> {
-    sub_bars.retain(|(bar, _)| bar.exchange_timestamp_unix_nanos >= bucket_open_unix_nanos);
-    sub_bars.sort_unstable_by_key(|(bar, _)| bar.exchange_timestamp_unix_nanos);
-    let (first, _) = *sub_bars.first()?;
-    if first.exchange_timestamp_unix_nanos != bucket_open_unix_nanos {
-        return None;
-    }
+    sub_bars: Vec<(MarketBar, i64)>,
+    end: i64,
+) -> Option<(Option<FormingBar>, i64)> {
+    let boundary = end.checked_sub(1)?;
+    let Some(&(first, _)) = sub_bars.first() else {
+        return Some((None, boundary));
+    };
     let mut bar = MarketBar {
         source_sequence,
         exchange_timestamp_seconds: bucket_open_unix_nanos.div_euclid(NANOS_PER_SECOND),
@@ -1575,20 +1557,22 @@ fn fold_sub_bars_into_forming_bar(
     };
     let mut next_open = bucket_open_unix_nanos;
     for (sub, duration_secs) in sub_bars {
-        if sub.exchange_timestamp_unix_nanos != next_open {
-            break; // No provider watermark proves that an intervening hole is empty.
+        if sub.exchange_timestamp_unix_nanos < next_open {
+            return None;
+        }
+        next_open = sub
+            .exchange_timestamp_unix_nanos
+            .checked_add(duration_secs.checked_mul(NANOS_PER_SECOND)?)?;
+        if next_open > end {
+            return None;
         }
         bar.high = bar.high.max(sub.high);
         bar.low = bar.low.min(sub.low);
         bar.close = sub.close;
         bar.volume = bar.volume.checked_add(sub.volume)?;
-        next_open = next_open.checked_add(duration_secs.checked_mul(NANOS_PER_SECOND)?)?;
     }
     bar.validate().ok()?;
-    Some((
-        FormingBar { bar, trades: None },
-        next_open.saturating_sub(1),
-    ))
+    Some((Some(FormingBar { bar, trades: None }), boundary))
 }
 
 /// Rebuilds the still-open tick bundle from one-trade history.
@@ -2215,7 +2199,7 @@ mod tests {
     }
 
     #[test]
-    fn sparse_subbar_replay_fences_only_the_contiguous_prefix() {
+    fn sparse_replay_rejects_reordering_and_covers_quiet_periods() {
         let bucket_open_secs = 1_800_000_000_i64;
         let bucket_open_nanos = bucket_open_secs * NANOS_PER_SECOND;
         let m0 = MarketBar {
@@ -2248,19 +2232,26 @@ mod tests {
             close: 498_250,
             volume: 15,
         };
+        let end = (bucket_open_secs + 43 * 60) * NANOS_PER_SECOND;
+        assert!(
+            fold_sub_bars_into_forming_bar(bucket_open_nanos, 99, vec![(m41, 60), (m0, 60)], end)
+                .is_none()
+        );
         let (forming, boundary) = fold_sub_bars_into_forming_bar(
             bucket_open_nanos,
             99,
-            vec![(m41, 60), (s35, 1), (m0, 60)],
+            vec![(m0, 60), (m41, 60), (s35, 1)],
+            end,
         )
-        .expect("hierarchical fold produces forming bar");
+        .expect("completed replay");
+        let forming = forming.expect("sparse forming");
         assert_eq!(forming.bar.source_sequence, 99);
         assert_eq!(forming.bar.exchange_timestamp_unix_nanos, bucket_open_nanos);
         assert_eq!(forming.bar.open, 500_000);
-        assert_eq!(forming.bar.high, 501_000);
-        assert_eq!(forming.bar.low, 499_500);
-        assert_eq!(forming.bar.close, 500_500);
-        assert_eq!(forming.bar.volume, 120);
-        assert_eq!(boundary, (bucket_open_secs + 60) * NANOS_PER_SECOND - 1);
+        assert_eq!(forming.bar.high, 502_500);
+        assert_eq!(forming.bar.low, 497_750);
+        assert_eq!(forming.bar.close, 498_250);
+        assert_eq!(forming.bar.volume, 475);
+        assert_eq!(boundary, end - 1);
     }
 }

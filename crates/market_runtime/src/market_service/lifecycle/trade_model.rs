@@ -276,7 +276,7 @@ impl TradeModel {
         self.quantity_scale = quantity_scale;
         self.forming_tail_sequence = forming.as_ref().map(|forming| forming.bar.source_sequence);
         self.bars = working;
-        // The exact before-open cutoff declares a display-only forming sample.
+        // The exact before-open cutoff marks a provisional forming sample.
         let boundary = handoff_boundary_unix_nanos.unwrap_or(last_bar_boundary);
         self.history_boundary = if matches!(self.cadence, TradeLiveCadence::Fixed { .. })
             && forming.is_some()
@@ -506,6 +506,12 @@ impl TradeModel {
             }
             updated_trade_bar(last, trade).map(Some)
         } else {
+            // The active native bar was provisional. Settle its entire
+            // parent bucket before publishing the buffered next open.
+            if self.has_opaque_forming() {
+                self.buffer_trade(trade)?;
+                return Err("Native forming sample needs a covering close");
+            }
             if self.skipped_open_bucket(start, last, seconds, live) {
                 self.buffer_trade(trade)?;
                 return Err("Trade skipped an active session bucket");
@@ -553,21 +559,6 @@ impl TradeModel {
         let Some(last) = self.bars.last().copied() else {
             return self.start_live_only_bar(trade, exchange_nanos);
         };
-        if self.has_opaque_forming() {
-            // Keep displaying the native sample, but don't add any uncertain
-            // prints to its possibly overlapping volume. Once it closes,
-            // covering history settles it and the buffered next bucket.
-            if exchange_nanos < last.exchange_timestamp_unix_nanos {
-                return Ok(false);
-            }
-            self.buffer_trade(trade)?;
-            if self.series.period.duration_nanos().is_some_and(|width| {
-                exchange_nanos >= last.exchange_timestamp_unix_nanos.saturating_add(width)
-            }) {
-                return Err("Native forming sample needs a covering close".into());
-            }
-            return Ok(false);
-        }
         let next = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
                 let Some(bar) = self.fixed_trade_bar(last, trade, exchange_nanos, seconds, live)?

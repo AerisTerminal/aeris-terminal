@@ -368,7 +368,7 @@ fn replay_handoff_matches_continuous_feed_with_late_seed_overlap() {
 }
 
 #[test]
-fn replay_preserves_uncertain_native_prints_until_the_provider_closes_the_bucket() {
+fn replay_provisional_prints_yield_to_the_authoritative_close() {
     let (mut boundary, request) = setup_overlap_replay();
     let mut native = minute_bars(3, 1)[0];
     native.volume = 5;
@@ -397,22 +397,18 @@ fn replay_preserves_uncertain_native_prints_until_the_provider_closes_the_bucket
         RithmicRealtimeEvent::Trade(1, trade)
     };
     boundary.provider_event(print(1, 181_000_000_000, 104, 3));
-    assert_eq!(
-        settled_overlap_replay(&boundary)
-            .last()
-            .expect("native bar")
-            .volume,
-        5
-    );
+    let provisional = settled_overlap_replay(&boundary);
+    let bar = provisional.last().expect("provisional native bar");
+    assert_eq!((bar.close, bar.high, bar.volume), (104, 104, 8));
     boundary.provider_event(print(2, next_open, 109, 2));
     boundary.provider_event(print(3, next_open + 1_000_000_000, 111, 4));
     let recovery = boundary.history_request();
     let mut history = minute_bars(0, 4);
-    history.last_mut().expect("closed bar").volume = 8;
+    history.last_mut().expect("closed bar").volume = 6;
     boundary.complete(recovery, history, None);
     let bars = settled_overlap_replay(&boundary);
     assert_eq!(
-        bars[3].volume, 8,
+        bars[3].volume, 6,
         "only the provider closes the opaque candle"
     );
     let live_bar = bars.last().expect("newly formed bar");
