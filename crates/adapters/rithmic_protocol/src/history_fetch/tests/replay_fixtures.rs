@@ -96,11 +96,11 @@ fn switched_cache(control: &[MarketBar]) -> RithmicHistoryClient {
         .collect::<Vec<_>>();
     let instrument = installed(1);
     cache.store_closed(
-        &instrument.venue_id,
-        &instrument.provider_symbol,
+        (&instrument.venue_id, &instrument.provider_symbol),
         60,
         (2, 0),
         &incomplete,
+        None,
     );
     let mut client = RithmicHistoryClient::new(RithmicLoginRevision::default());
     client.bar_cache = Some(cache);
@@ -163,11 +163,11 @@ fn quiet_recent_cme_intervals_cannot_starve_an_older_hole_across_switches() {
         assert!(fixture.requests.len() <= 1 + MAXIMUM_CACHE_REPAIR_RANGES);
         let instrument = installed(1);
         client.bar_cache.as_mut().expect("cached").store_closed(
-            &instrument.venue_id,
-            &instrument.provider_symbol,
+            (&instrument.venue_id, &instrument.provider_symbol),
             60,
             (2, 0),
             &returned_bars,
+            None,
         );
     }
     assert_eq!(
@@ -241,11 +241,16 @@ fn forming_fixture_plan() -> PreparedHistoryPlan {
 
 #[test]
 fn replay_handoff_uses_completed_subbar_end_instead_of_partial_request_end() {
+    let mut plan = forming_fixture_plan();
+    let mut window = plan.replay.range;
+    window.end_unix_nanos += 500_000_000;
+    plan.live_repair(Some(window))
+        .expect("overlapping live repair");
     let (_, forming, cutoff) = collect_replay(
         &mut FormingHistoryFixture {
             completed_second: true,
         },
-        &forming_fixture_plan(),
+        &plan,
         None,
         &Arc::new(AtomicBool::new(false)),
     )

@@ -966,22 +966,29 @@ impl MarketEngine {
         bars: impl AsRef<[MarketBar]>,
         publish: bool,
     ) -> Result<Vec<ConsumerPublication>, EngineError> {
-        self.providers
-            .verify_generation(&series.provider_id, provider_generation)?;
-        self.providers
-            .verify_request(&series.provider_id, ProviderRequest::HistoricalBars)?;
-        let snapshot = self.series.replace_window(
-            series,
-            provider_generation,
-            scales.price,
-            scales.quantity,
-            bars.as_ref(),
-        )?;
+        let snapshot =
+            self.replace_chart_window(provider_generation, series, scales, bars.as_ref(), false)?;
         if publish {
             self.publish_snapshot(series, &snapshot)
         } else {
             Ok(Vec::new())
         }
+    }
+
+    pub(crate) fn replace_chart_window(
+        &mut self,
+        provider_generation: ProviderGeneration,
+        series: &BarSeriesKey,
+        scales: SeriesScales,
+        bars: &[MarketBar],
+        forming: bool,
+    ) -> Result<Arc<SeriesSnapshot>, EngineError> {
+        self.providers
+            .verify_generation(&series.provider_id, provider_generation)?;
+        self.providers
+            .verify_request(&series.provider_id, ProviderRequest::HistoricalBars)?;
+        self.series
+            .replace_window(series, provider_generation, scales, bars, forming)
     }
 
     /// Publishes the current covering snapshot of one installed series to every

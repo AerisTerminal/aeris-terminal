@@ -182,6 +182,10 @@ impl ProviderChannels<'_> {
         }
         match self.realtime_publications.try_send(event) {
             Ok(()) => self.coordinator_wake.notify(),
+            Err(TrySendError::Full(RithmicRealtimeEvent::Trade(..))) => {
+                self.coordinator_wake
+                    .report_trade_loss("rithmic", generation);
+            }
             Err(TrySendError::Full(_)) => {
                 self.coordinator_wake.report_overflow("rithmic", generation);
             }

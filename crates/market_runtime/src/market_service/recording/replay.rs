@@ -1465,6 +1465,7 @@ mod tests {
             provider_generation: ProviderGeneration(NonZeroU64::MIN),
             instrument: harness.replays.instrument(&symbol),
             maximum_bars: 10,
+            repair: None,
             range: None,
             stop: Arc::default(),
             backfill_trades: false,

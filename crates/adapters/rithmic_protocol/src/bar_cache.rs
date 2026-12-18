@@ -58,9 +58,6 @@ impl SeriesBarCache {
     /// (keeping the incoming bar on collisions) and capping to the newest
     /// [`MAXIMUM_CACHED_BARS_PER_SERIES`] bars.
     pub fn merge(&mut self, incoming: &[MarketBar]) {
-        if incoming.is_empty() {
-            return;
-        }
         let mut by_timestamp = BTreeMap::<i64, MarketBar>::new();
         for bar in &self.bars {
             by_timestamp.insert(bar.exchange_timestamp_unix_nanos, *bar);
@@ -211,14 +208,17 @@ impl RithmicBarCache {
     /// Merges closed bars into the cache and atomically persists to disk.
     pub fn store_closed(
         &mut self,
-        exchange: &str,
-        symbol: &str,
+        instrument: (&str, &str),
         interval_seconds: u32,
         scales: (u8, u8),
         closed_bars: &[MarketBar],
+        replace: Option<std::ops::Range<i64>>,
     ) {
         let (price_scale, quantity_scale) = scales;
-        if closed_bars.is_empty() {
+        let (exchange, symbol) = instrument;
+        if replace.is_some() {
+            self.get(exchange, symbol, interval_seconds, scales);
+        } else if closed_bars.is_empty() {
             return;
         }
         let key = (exchange.to_string(), symbol.to_string(), interval_seconds);
@@ -234,6 +234,11 @@ impl RithmicBarCache {
                 covered_end_seconds: 0,
                 bars: Vec::new(),
             });
+        if let Some(range) = replace {
+            entry
+                .bars
+                .retain(|bar| !range.contains(&bar.exchange_timestamp_unix_nanos));
+        }
         entry.merge(closed_bars);
         if let Some(path) = self.file_path(exchange, symbol, interval_seconds) {
             write_cache_file(&path, &entry);
@@ -374,7 +379,7 @@ mod tests {
         }
         let mut cache = RithmicBarCache::with_directory(Some(dir.clone()));
         let first = vec![sample_bar(600, 10_000), sample_bar(660, 10_100)];
-        cache.store_closed("CME", "NQZ6", 60, (2, 0), &first);
+        cache.store_closed(("CME", "NQZ6"), 60, (2, 0), &first, None);
 
         let mut reloaded = RithmicBarCache::with_directory(Some(dir.clone()));
         let hit = reloaded
@@ -385,13 +390,36 @@ mod tests {
         assert_eq!(hit.covered_end_seconds, 660);
 
         let tail = vec![sample_bar(660, 10_150), sample_bar(720, 10_200)];
-        reloaded.store_closed("CME", "NQZ6", 60, (2, 0), &tail);
+        reloaded.store_closed(("CME", "NQZ6"), 60, (2, 0), &tail, None);
         let updated = reloaded
             .get("CME", "NQZ6", 60, (2, 0))
             .expect("updated hit");
         assert_eq!(updated.bars.len(), 3);
         assert_eq!(updated.bars[1].close, 10_150);
         assert_eq!(updated.covered_end_seconds, 720);
+
+        reloaded.store_closed(
+            ("CME", "NQZ6"),
+            60,
+            (2, 0),
+            &[],
+            Some(660_000_000_000..720_000_000_000),
+        );
+        let mut repaired = RithmicBarCache::with_directory(Some(dir.clone()));
+        let bars = &repaired
+            .get("CME", "NQZ6", 60, (2, 0))
+            .expect("repaired disk cache")
+            .bars;
+        assert_eq!(
+            bars,
+            &[
+                first[0],
+                MarketBar {
+                    source_sequence: 2,
+                    ..tail[1]
+                }
+            ]
+        );
 
         // Mismatched scales are rejected cleanly.
         assert!(reloaded.get("CME", "NQZ6", 60, (4, 0)).is_none());

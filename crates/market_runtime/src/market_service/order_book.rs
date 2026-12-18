@@ -59,9 +59,6 @@ pub(super) struct ProviderOrderBook {
     pub(super) trade_tape_dirty: bool,
     pub(super) trade_tape_published_at: Option<std::time::Instant>,
     pub(super) retention_clock_unix_nanos: i64,
-    /// When the current session last delivered a newer top of book. Trade-built
-    /// series on the same instrument treat it as feed liveness between trades.
-    pub(super) quote_observed_at: Option<std::time::Instant>,
     /// Canonical market-by-order image. It mirrors the provider's order-level
     /// stream, which flows only while the instrument holds a subscription.
     pub(super) order_levels: OrderLevelBook,
@@ -119,7 +116,6 @@ impl ProviderOrderBook {
             trade_tape_dirty: true,
             trade_tape_published_at: None,
             retention_clock_unix_nanos: 0,
-            quote_observed_at: None,
             order_levels: OrderLevelBook::new(
                 NonZeroUsize::new(MAXIMUM_ORDER_LEVEL_ORDERS).unwrap_or(NonZeroUsize::MIN),
             ),
@@ -246,7 +242,6 @@ impl ProviderOrderBook {
 
     pub(super) fn invalidate_live_market(&mut self, session_generation: u64) -> bool {
         let quote_changed = self.top_of_book.take().is_some();
-        self.quote_observed_at = None;
         let trades_changed = !self.recent_trades.is_empty() || !self.traded_volumes.is_empty();
         let previous_revision = self.book.revision();
         self.reset_recent_trades_for_session(session_generation);

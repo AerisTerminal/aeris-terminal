@@ -150,10 +150,10 @@ impl HistorySource for LiveRithmicHistory {
             .ok_or_else(|| "Provider instrument is not installed".to_string())?;
         let instrument = history_instrument_from_install(installed);
         self.client.fetch(
-            &request.series,
-            request.provider_generation.0.get(),
+            (&request.series, request.provider_generation.0.get()),
             &instrument,
             request.req_window(),
+            request.range.is_none(),
             &request.stop,
         )
     }

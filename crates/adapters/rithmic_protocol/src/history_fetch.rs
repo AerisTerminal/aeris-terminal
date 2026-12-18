@@ -205,21 +205,25 @@ impl RithmicHistoryClient {
     /// vault credentials, transport failure, or cancellation.
     pub fn fetch(
         &mut self,
-        series: &BarSeriesKey,
-        provider_generation: u64,
+        identity: (&BarSeriesKey, u64),
         installed: &HistoryInstrument,
         window: HistoryFetchWindow,
+        current: bool,
         stop: &Arc<AtomicBool>,
     ) -> Result<ProviderHistorySnapshot, String> {
+        let (series, provider_generation) = identity;
         let started = Instant::now();
         if stop.load(Ordering::Acquire) {
             return Err("Rithmic history request was cancelled".to_string());
         }
         let mut plan = prepare_history_plan(series, provider_generation, installed, window)
             .map_err(|error| error.0)?;
-        let cache_key = cacheable_fixed_interval_seconds(plan.interval, window.range.is_none());
+        let repair = plan.live_repair(window.range.filter(|_| current))?;
+        let cache_key = cacheable_fixed_interval_seconds(plan.interval, current);
         let cache_started = Instant::now();
-        let cached_bars = cache_key.and_then(|seconds| self.cached_prefix(&mut plan, seconds));
+        let cached_bars = cache_key
+            .filter(|_| repair.is_none())
+            .and_then(|seconds| self.cached_prefix(&mut plan, seconds));
         let cache_read_ms = cache_started.elapsed().as_millis();
         let history_req_sent_ms = started.elapsed().as_millis();
         let (bars, forming, handoff_boundary_unix_nanos) = self
@@ -243,19 +247,22 @@ impl RithmicHistoryClient {
                 history_req_sent_ms,
                 history_resolved_ms
             );
-            if !bars.is_empty() {
+            if (!bars.is_empty() || repair.is_some()) && !stop.load(Ordering::Acquire) {
                 let cache = self
                     .bar_cache
                     .get_or_insert_with(RithmicBarCache::default_disk_backed);
                 cache.store_closed(
-                    plan.instrument.descriptor.venue_id.as_str(),
-                    plan.instrument.descriptor.provider_symbol.as_str(),
+                    (
+                        &plan.instrument.descriptor.venue_id,
+                        &plan.instrument.descriptor.provider_symbol,
+                    ),
                     interval_seconds,
                     (
                         plan.instrument.descriptor.price_scale,
                         plan.instrument.descriptor.quantity_scale,
                     ),
                     &bars,
+                    repair,
                 );
             }
         }
@@ -792,6 +799,40 @@ struct PreparedHistoryPlan {
     maximum_visible_bars: usize,
 }
 
+impl PreparedHistoryPlan {
+    fn live_repair(
+        &mut self,
+        window: Option<HistoryRange>,
+    ) -> Result<Option<std::ops::Range<i64>>, String> {
+        // A current request with an explicit range is a live repair. Never use
+        // the cached prefix or the closed-only viewport handoff for this replay.
+        let Some(range) = window else { return Ok(None) };
+        let ChartAggregation::FixedSeconds(seconds) = self.interval.aggregation() else {
+            return Err("Expected a fixed Rithmic repair interval".into());
+        };
+        let width = i64::from(seconds.get()) * NANOS_PER_SECOND;
+        let closed = range.end_unix_nanos.div_euclid(width) * width;
+        // collect_time_bars pads both edges before filtering by bucket start.
+        let count = (closed - range.start_unix_nanos).div_euclid(width) + 3;
+        let limit = usize::try_from(count)
+            .ok()
+            .and_then(NonZeroUsize::new)
+            .filter(|n| n.get() <= MAXIMUM_REPLAY_BARS)
+            .ok_or("Rithmic repair exceeds the replay limit")?;
+        self.maximum_visible_bars = limit.get();
+        self.replay.maximum_bars = limit;
+        // Replay only whole seconds so the trigger's partial second stays buffered.
+        let end = range.end_unix_nanos.div_euclid(NANOS_PER_SECOND) * NANOS_PER_SECOND;
+        if end > range.start_unix_nanos {
+            self.replay.range.end_unix_nanos = end;
+        }
+        self.replay.forming = FormingPlan::Bucket {
+            closed_before_unix_nanos: closed,
+        };
+        Ok(Some(range.start_unix_nanos..closed))
+    }
+}
+
 fn prepare_history_plan(
     series: &BarSeriesKey,
     provider_generation: u64,
@@ -1107,6 +1148,14 @@ fn collect_replay(
         bars.extend(open_session.take());
     }
     if bars.is_empty() {
+        if let FormingPlan::Bucket {
+            closed_before_unix_nanos,
+        } = replay.forming
+        {
+            let (forming, boundary) =
+                split_time_bucket(transport, plan, &mut bars, closed_before_unix_nanos, stop);
+            return Ok((bars, forming, boundary));
+        }
         return Ok(empty_replay_result(replay));
     }
     for (index, bar) in bars.iter_mut().enumerate() {

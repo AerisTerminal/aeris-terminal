@@ -508,3 +508,22 @@ fn catalog_symbol_selection_commits_only_after_its_fenced_resolution() {
     assert!(boundary.events().into_iter().all(|event|
         !matches!(event, MarketRuntimeEvent::SelectionOutcome(_))));
 }
+
+impl Boundary {
+    pub(super) fn trade_loss_after(&mut self, duration: std::time::Duration) {
+        self.clock.advance(duration);
+        let wake = Box::leak(Box::new(
+            crate::market_service::ProviderCoordinatorWake::for_tests(),
+        ));
+        self.coordinator.providers.wake = Some(wake);
+        wake.report_trade_loss("rithmic", self.provider_generation);
+        self.tick();
+    }
+
+    pub(super) fn assert_no_history_request(&self) {
+        assert!(matches!(
+            self.history.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+    }
+}

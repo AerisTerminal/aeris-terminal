@@ -509,6 +509,7 @@ pub struct ProviderCoordinatorWake {
 struct ProviderWakeSlot {
     overflow: AtomicU64,
     pending_overflow: AtomicU64,
+    trade_loss: AtomicU64,
     pending_failure: AtomicU64,
     catalog_overflow: AtomicBool,
 }
@@ -543,6 +544,13 @@ impl ProviderCoordinatorWake {
     pub fn for_test_providers(provider_ids: impl IntoIterator<Item = &'static str>) -> Self {
         let (commands, _receiver) = mpsc::sync_channel(1);
         Self::new(commands, provider_ids)
+    }
+
+    pub fn report_trade_loss(&self, provider: &str, generation: u64) {
+        if let Some(slot) = self.slots.get(provider) {
+            slot.trade_loss.fetch_max(generation, Ordering::AcqRel);
+            self.notify();
+        }
     }
 
     pub fn report_overflow(&self, provider: &str, generation: u64) {
@@ -629,6 +637,7 @@ pub struct HistoryRequest {
     pub instrument: Option<InstallProviderInstrument>,
     pub maximum_bars: usize,
     pub range: Option<HistoryRange>,
+    pub(super) repair: Option<HistoryRange>,
     pub stop: Arc<AtomicBool>,
     /// Whether the history worker should enqueue a low-priority 1-tick
     /// historical trade backfill after this current-window bar load completes.
@@ -640,7 +649,10 @@ impl HistoryRequest {
     pub const fn req_window(&self) -> HistoryFetchWindow {
         HistoryFetchWindow {
             maximum_bars: self.maximum_bars,
-            range: self.range,
+            range: match self.repair {
+                Some(window) => Some(window),
+                None => self.range,
+            },
         }
     }
 }

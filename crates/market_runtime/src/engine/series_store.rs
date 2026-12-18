@@ -262,7 +262,7 @@ pub(crate) struct SeriesStore {
 enum InstallMode {
     History,
     Repair,
-    Window,
+    Window { forming: bool },
     Realtime { forming: bool },
 }
 
@@ -337,19 +337,16 @@ impl SeriesStore {
         &mut self,
         series: &BarSeriesKey,
         provider_generation: ProviderGeneration,
-        price_scale: u8,
-        quantity_scale: u8,
+        scales: SeriesScales,
         bars: &[MarketBar],
+        forming: bool,
     ) -> Result<Arc<SeriesSnapshot>, EngineError> {
         self.install_inner(
             series.clone(),
             provider_generation,
-            SeriesScales {
-                price: price_scale,
-                quantity: quantity_scale,
-            },
+            scales,
             bars,
-            InstallMode::Window,
+            InstallMode::Window { forming },
         )
     }
 
@@ -362,7 +359,8 @@ impl SeriesStore {
         mode: InstallMode,
     ) -> Result<Arc<SeriesSnapshot>, EngineError> {
         let (forming, realtime) = match mode {
-            InstallMode::History | InstallMode::Repair | InstallMode::Window => (false, false),
+            InstallMode::History | InstallMode::Repair => (false, false),
+            InstallMode::Window { forming } => (forming, false),
             InstallMode::Realtime { forming } => (forming, true),
         };
         validate_install_inputs(&series, scales.price, scales.quantity, bars)?;
@@ -423,7 +421,7 @@ impl SeriesStore {
             forming,
             bars: covering_bars.to_vec().into(),
         });
-        let stored = replacement_series(covering, retained_tail, realtime)?;
+        let stored = replacement_series(covering, retained_tail, realtime || forming)?;
         self.total_bars = projected;
         let snapshot = stored.snapshot();
         self.series.insert(series, stored);
@@ -443,7 +441,8 @@ impl SeriesStore {
         };
         let (forming, realtime, repair) = match mode {
             InstallMode::History => (false, false, false),
-            InstallMode::Repair | InstallMode::Window => (false, false, true),
+            InstallMode::Repair => (false, false, true),
+            InstallMode::Window { forming } => (forming, false, true),
             InstallMode::Realtime { forming } => (forming, true, false),
         };
         if provider_generation < current.covering.provider_generation {
@@ -997,7 +996,10 @@ fn retained_history_tail(
     quantity_scale: u8,
     bars: &[MarketBar],
 ) -> Option<SeriesTail> {
-    if matches!(mode, InstallMode::Realtime { .. } | InstallMode::Window) {
+    if matches!(
+        mode,
+        InstallMode::Realtime { .. } | InstallMode::Window { .. }
+    ) {
         return None;
     }
     // Completed history cannot erase a newer forming candle. Preserve its

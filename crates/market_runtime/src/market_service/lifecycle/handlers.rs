@@ -301,11 +301,20 @@ impl Coordinator<'_> {
             self.recover_candle_series(series, generation, stage, detail);
             return;
         }
-        if self
+        let Some(live) = self
             .series
             .trade_lifecycle(series)
-            .is_none_or(|live| live.generation != generation || live.awaiting_history())
-        {
+            .filter(|live| live.generation == generation)
+        else {
+            return;
+        };
+        if live.awaiting_history() {
+            // A second loss invalidates the outstanding cutoff. The cancelled
+            // completion reissues covering history without changing generation.
+            self.cancel_inflight_history_for_live_recovery(series, generation);
+            if let Some(model) = self.series.trade_mut(series) {
+                model.plan_repair();
+            }
             return;
         }
         diagnostic!(

@@ -43,6 +43,7 @@ pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) live_session_generation: Option<u64>,
     pub(in crate::market_service) last_trade_sequence: Option<u64>,
     history_boundary: TradeHistoryBoundary,
+    pub(in crate::market_service) repair: Option<super::super::HistoryRange>,
     pub(in crate::market_service) last_publication_at: Instant,
     pub(in crate::market_service) last_trade_at: Option<Instant>,
     /// Stall recoveries since the last trade; the watchdog waits longer after each.
@@ -146,6 +147,7 @@ impl TradeModel {
             forming_tail_sequence: None,
             live_session_generation: None,
             last_trade_sequence: None,
+            repair: None,
             history_boundary: TradeHistoryBoundary::CoveredThrough(i64::MIN),
             last_trade_at: None,
             quiet_stall_recoveries: 0,
@@ -154,6 +156,7 @@ impl TradeModel {
     }
 
     pub(in crate::market_service) fn reset(&mut self, generation: ProviderGeneration) {
+        self.repair = None;
         self.generation = generation;
         self.bars.clear();
         self.buffered.clear();
@@ -192,7 +195,7 @@ impl TradeModel {
     pub(in crate::market_service) fn replay_buffered(&mut self) -> Result<(), String> {
         let mut buffered = std::mem::take(&mut self.buffered);
         while let Some(trade) = buffered.pop_front() {
-            match self.apply_trade(&trade) {
+            match self.apply_trade(&trade, false) {
                 Ok(changed) => self.dirty |= changed,
                 Err(error) => {
                     if self.has_opaque_forming() {
@@ -222,6 +225,7 @@ impl TradeModel {
         self.last_trade_sequence = None;
         self.last_publication_at = self.clock.monotonic();
         self.last_trade_at = None;
+        self.repair = None;
         self.history_mode = TradeHistoryMode::LiveOnly;
         self.replay_buffered()
     }
@@ -331,7 +335,7 @@ impl TradeModel {
     ) -> Result<(), String> {
         self.last_trade_at = Some(self.clock.monotonic());
         self.quiet_stall_recoveries = 0;
-        if self.apply_trade(trade)? {
+        if self.apply_trade(trade, true)? {
             self.dirty = true;
         }
         Ok(())
@@ -340,9 +344,11 @@ impl TradeModel {
     pub(in crate::market_service) fn buffer_trade(
         &mut self,
         trade: &MarketTrade,
-    ) -> Result<(), String> {
+    ) -> Result<(), &'static str> {
         if self.buffered.len() == LIVE_BUFFER_CAPACITY {
-            return Err("Trade-built history/live buffer overflowed".to_string());
+            self.buffered.clear();
+            self.buffered.push_back(trade.clone());
+            return Err("Trade-built history/live buffer overflowed");
         }
         self.quiet_stall_recoveries = 0;
         self.buffered.push_back(trade.clone());
@@ -388,12 +394,80 @@ impl TradeModel {
         self.history_mode = TradeHistoryMode::Covering;
     }
 
+    // The inclusive history fence also covers empty buckets. Never infer it
+    // from the newest live bar, which may be separated by a trading break.
+    fn reconciled_through_bucket(&self, width: i64) -> i64 {
+        let (TradeHistoryBoundary::CoveredThrough(at) | TradeHistoryBoundary::OpaqueForming(at)) =
+            self.history_boundary;
+        at.saturating_add(1).div_euclid(width).saturating_sub(1)
+    }
+
+    fn skipped_open_bucket(&self, at: i64, last: MarketBar, seconds: i64, live: bool) -> bool {
+        use aeris_instruments::SessionPhase;
+        if !live || self.series.provider_id != "rithmic" || self.is_live_only() {
+            return false;
+        }
+        let width = seconds * 1_000_000_000;
+        let mut missing = last
+            .exchange_timestamp_unix_nanos
+            .div_euclid(width)
+            .max(self.reconciled_through_bucket(width))
+            + 1;
+        let end = at.div_euclid(width);
+        while missing < end {
+            let ms = missing * (width / 1_000_000);
+            if matches!(
+                self.calendar.phase(&self.series.instrument_id, ms),
+                SessionPhase::Open | SessionPhase::AlwaysOpen | SessionPhase::Extended
+            ) {
+                return true;
+            }
+            let Some((next, _)) = self
+                .calendar
+                .next_transition(&self.series.instrument_id, ms)
+            else {
+                break;
+            };
+            missing = (missing + 1).max(next.div_euclid(width / 1_000_000));
+        }
+        false
+    }
+
+    pub(super) fn plan_repair(&mut self) {
+        if self.series.provider_id != "rithmic"
+            || !matches!(self.cadence, TradeLiveCadence::Fixed { .. })
+            || self.is_live_only()
+        {
+            return;
+        }
+        let Some(last) = self.bars.last() else { return };
+        let start = last.exchange_timestamp_unix_nanos;
+        let latest = self
+            .buffered
+            .back()
+            .and_then(|t| t.metadata.timestamps.history_clock_unix_nanos())
+            .or_else(|| self.clock.wall_nanos())
+            .unwrap_or(start);
+        let end = if self.repair.is_some() {
+            latest.max(self.clock.wall_nanos().unwrap_or(latest))
+        } else {
+            latest
+        };
+        if end > start {
+            self.repair = Some(super::super::HistoryRange {
+                start_unix_nanos: start,
+                end_unix_nanos: end,
+            });
+        }
+    }
+
     fn fixed_trade_bar(
-        &self,
+        &mut self,
         last: MarketBar,
         trade: &MarketTrade,
         exchange_nanos: i64,
         seconds: i64,
+        live: bool,
     ) -> Result<Option<MarketBar>, &'static str> {
         let trade_seconds = exchange_nanos.div_euclid(1_000_000_000);
         if trade_seconds < last.exchange_timestamp_seconds {
@@ -411,6 +485,10 @@ impl TradeModel {
             updated_trade_bar(last, trade).map(Some)
         } else {
             let intervals = elapsed.div_euclid(seconds);
+            if intervals >= 2 && self.skipped_open_bucket(exchange_nanos, last, seconds, live) {
+                self.buffer_trade(trade)?;
+                return Err("Trade skipped an active session bucket");
+            }
             let start_seconds = last
                 .exchange_timestamp_seconds
                 .checked_add(intervals.saturating_mul(seconds))
@@ -457,10 +535,7 @@ impl TradeModel {
             started_trade_bar(last, trade, next_open).map(Some)
         }
     }
-    pub(in crate::market_service) fn apply_trade(
-        &mut self,
-        trade: &MarketTrade,
-    ) -> Result<bool, String> {
+    fn apply_trade(&mut self, trade: &MarketTrade, live: bool) -> Result<bool, String> {
         trade.validate().map_err(|error| error.to_string())?;
         let Some(exchange_nanos) = self.eligible_trade_timestamp(trade)? else {
             return Ok(false);
@@ -485,7 +560,8 @@ impl TradeModel {
         }
         let next = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
-                let Some(bar) = self.fixed_trade_bar(last, trade, exchange_nanos, seconds)? else {
+                let Some(bar) = self.fixed_trade_bar(last, trade, exchange_nanos, seconds, live)?
+                else {
                     return Ok(false);
                 };
                 bar

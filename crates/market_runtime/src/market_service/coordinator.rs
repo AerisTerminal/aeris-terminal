@@ -269,6 +269,7 @@ impl<'a> Coordinator<'a> {
             engine,
             studies: configured_studies(),
             providers,
+            clock_sample: None,
             clock,
             calendar: super::calendar::MarketCalendarService::default(),
             provider_epochs: ProviderEpochRegistry::default(),
@@ -353,6 +354,24 @@ enum InitialTradingSnapshot {
 impl Coordinator<'_> {
     fn begin_turn(&mut self) {
         self.studies.begin_turn();
+        if let Some(wall) = self.clock.wall_nanos() {
+            let now = self.clock.monotonic();
+            if let Some((previous, then)) = self.clock_sample.replace((now, wall))
+                && let Ok(elapsed) =
+                    i64::try_from(now.saturating_duration_since(previous).as_nanos())
+                && wall.saturating_sub(then).abs_diff(elapsed) > 5_000_000_000
+                && let Some(generation) = self
+                    .engine
+                    .provider_status("rithmic")
+                    .and_then(|s| s.generation)
+            {
+                self.recover_trade_sequence_gaps(
+                    "rithmic",
+                    generation.0.get(),
+                    "Wall clock diverged from monotonic time",
+                );
+            }
+        }
         if self.trading_feed.attached()
             && self.initial_trading_snapshot == InitialTradingSnapshot::Pending
         {
@@ -444,6 +463,15 @@ impl Coordinator<'_> {
 fn drain_coordinator_events(coordinator: &mut Coordinator<'_>) -> DrainOutcome {
     if let Some(wake) = coordinator.providers.wake {
         for (provider, slot) in wake.slots.iter() {
+            // Fence queued trades before draining the first post-loss bucket.
+            let lost = slot.trade_loss.swap(0, Ordering::AcqRel);
+            if lost != 0 {
+                coordinator.recover_trade_sequence_gaps(
+                    provider,
+                    lost,
+                    "Local trade queue overflow",
+                );
+            }
             if slot.catalog_overflow.swap(false, Ordering::AcqRel) {
                 coordinator.reject_overflowed_catalog(provider);
             }
@@ -581,6 +609,7 @@ pub(super) struct Coordinator<'a> {
     pub(super) studies: StudyRuntime,
     pub(super) providers: ProviderDispatch<'a>,
     pub(super) clock: Arc<dyn super::clock::Clock>,
+    clock_sample: Option<(Instant, i64)>,
     pub(super) calendar: super::calendar::MarketCalendarService,
     pub(super) provider_epochs: ProviderEpochRegistry,
     pub(super) provider_registry: super::provider_session::ProviderRegistry,
@@ -821,7 +850,7 @@ impl Coordinator<'_> {
             };
             let last = live.trade_model().map_or_else(
                 || live.last_progress(),
-                |model| Some(trade_series_progress(&self.order_books, series, model)),
+                |model| Some(trade_series_progress(model)),
             );
             if let Some(last) = last {
                 deadlines.entry(last + threshold).or_default().0 |= TimerKey::WATCHDOG;
@@ -6523,7 +6552,7 @@ mod tests {
     }
 
     #[test]
-    fn watchdog_quiet_trade_series_with_live_quotes_does_not_recover() {
+    fn watchdog_trade_timeout_is_independent_of_live_quotes() {
         let (mut coordinator, history_rx, clock, selected) = quiet_rithmic_trade_series();
         coordinator.order_books.insert(
             (selected.provider_id.clone(), selected.instrument_id),
@@ -6532,14 +6561,9 @@ mod tests {
         clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));
         coordinator.provider_quote("rithmic", 1, &watchdog_quote(1));
         coordinator.recover_stalled_live_series();
-        assert_no_history_request(&history_rx, "a newer quote proves the feed alive");
-        coordinator.provider_quote("rithmic", 1, &watchdog_quote(1));
-        clock.advance(super::super::watchdog::OPEN_STALL_THRESHOLD + Duration::from_secs(1));
-        coordinator.recover_stalled_live_series();
-        assert!(
-            history_rx.try_recv().is_ok(),
-            "a repeated quote is not progress, so trade and quote silence recovers"
-        );
+        history_rx
+            .try_recv()
+            .expect("the trade subscription stalled");
     }
 
     #[test]
@@ -6743,7 +6767,7 @@ mod tests {
             coordinator
                 .order_books
                 .get(&(selected.provider_id.clone(), selected.instrument_id.clone()))
-                .and_then(|book| book.quote_observed_at)
+                .and_then(|book| book.top_of_book.as_ref())
                 .is_some(),
             "the book accepted the newer quotes"
         );

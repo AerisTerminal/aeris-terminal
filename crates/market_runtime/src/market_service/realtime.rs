@@ -11,9 +11,8 @@ use super::{
     LIVE_HANDOFF_HISTORY_BARS, MarketBar, MarketStream, MarketTrade, OrderBookApplyOutcome,
     OrderLevelEvent, OrderLevelSubscription, Ordering, ProviderDemand, ProviderDisconnect,
     ProviderDisplayDepthEvent, ProviderEvent, ProviderEventKind, ProviderGeneration,
-    ProviderHealth, ProviderInstrumentDemand, ProviderOrderBook, ProviderTradeBatch,
-    SeriesLoadState, TopOfBookQuote, TradeModel, VecDeque, id, merge_live_candle,
-    series_state_payload, series_update_message,
+    ProviderHealth, ProviderInstrumentDemand, ProviderTradeBatch, SeriesLoadState, TopOfBookQuote,
+    TradeModel, VecDeque, id, merge_live_candle, series_state_payload, series_update_message,
 };
 use crate::study::StudyNonBarChange;
 #[cfg(test)]
@@ -47,24 +46,10 @@ pub(in crate::market_service) fn enqueue_bar_transition(
     Ok(())
 }
 
-/// When a trade-built series last showed its feed alive, for the stall watchdog.
-///
-/// Trades can stay silent for minutes on a healthy feed, and recovering each
-/// silence replays covering history from the provider. A newer quote for the
-/// same instrument and entitlement therefore counts as progress, and every
-/// consecutive recovery that a trade did not follow defers the next one.
-pub(super) fn trade_series_progress(
-    order_books: &BTreeMap<(String, String), ProviderOrderBook>,
-    series: &BarSeriesKey,
-    model: &TradeModel,
-) -> Instant {
-    let quoted = order_books
-        .get(&(series.provider_id.clone(), series.instrument_id.clone()))
-        .filter(|book| book.instrument.entitlement_id == series.entitlement_id)
-        .and_then(|book| book.quote_observed_at);
-    quoted.map_or(model.last_publication_at, |at| {
-        at.max(model.last_publication_at)
-    }) + super::watchdog::quiet_recovery_grace(model.quiet_stall_recoveries)
+/// Only this subscription's own progress can defer its watchdog.
+pub(super) fn trade_series_progress(model: &TradeModel) -> Instant {
+    model.last_trade_at.unwrap_or(model.last_publication_at)
+        + super::watchdog::quiet_recovery_grace(model.quiet_stall_recoveries)
 }
 
 impl SeriesLifecycle {
@@ -1850,16 +1835,12 @@ impl Coordinator<'_> {
         let instrument_id = quote.metadata.instrument_id.clone();
         let entitlement_id = quote.metadata.entitlement_id.clone();
         let observed_unix_nanos = quote.metadata.timestamps.received_unix_nanos;
-        let observed_at = self.clock.monotonic();
         let (quote_changed, trades_changed) = self
             .order_books
             .get_mut(&(provider.to_string(), instrument_id.clone()))
             .map_or((false, false), |order_book| {
                 let trades_changed = order_book.prune_recent_trades(observed_unix_nanos);
                 let quote_changed = order_book.install_top_of_book(quote);
-                if quote_changed {
-                    order_book.quote_observed_at = Some(observed_at);
-                }
                 (quote_changed, trades_changed)
             });
         if quote_changed || trades_changed {
@@ -2008,7 +1989,7 @@ impl Coordinator<'_> {
             .trade_lifecycle_iter_mut()
             .filter_map(|(series, live)| {
                 let model = live.trade_model()?;
-                let progress = trade_series_progress(&self.order_books, series, model);
+                let progress = trade_series_progress(model);
                 // A live-only series is already at its degraded floor; a stall
                 // recovery must not reseed it back to a loading series.
                 (live.connected
@@ -2434,6 +2415,7 @@ impl Coordinator<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ProviderOrderBook;
     use super::*;
     use crate::engine::StreamRequirements;
     use aeris_market_data::{AggressorTradeVolumes, DepthLevel, EventMetadata, QualifiedTimestamp};

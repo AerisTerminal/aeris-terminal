@@ -1097,6 +1097,11 @@ impl Coordinator<'_> {
             provider_generation: generation,
             instrument,
             maximum_bars,
+            repair: self
+                .series
+                .trade(series)
+                .and_then(|model| model.repair)
+                .filter(|_| range.is_none()),
             range,
             stop,
             backfill_trades,
@@ -1496,10 +1501,17 @@ impl Coordinator<'_> {
         else {
             return;
         };
-        if self.install_forming_only_history(ticket, generation, range, &snapshot) {
+        let repair = self
+            .series
+            .trade(series)
+            .and_then(|model| model.repair)
+            .filter(|_| range.is_none());
+        if repair.is_none()
+            && self.install_forming_only_history(ticket, generation, range, &snapshot)
+        {
             return;
         }
-        if snapshot.bars.is_empty()
+        if (snapshot.bars.is_empty() && repair.is_none())
             || self.older_page_reaches_nothing_older(series, range, &snapshot)
         {
             self.handle_empty_history(ticket, generation, range, &snapshot);
@@ -1518,13 +1530,17 @@ impl Coordinator<'_> {
                 })
         });
         let replacing_existing = self.engine.series_bar_count(series).is_some();
-        let Some(seeds_live) = self.repair_and_realign_history(
-            ticket,
-            generation,
-            range,
-            snapshot,
-            replacing_existing,
-        ) else {
+        let seeds_live = if let Some(window) = repair {
+            if !self.install_trade_repair(ticket, generation, window, snapshot) {
+                self.history_failed(series, generation);
+                return;
+            }
+            false // The reset already contains the drained live tail.
+        } else if let Some(seeded) =
+            self.repair_and_realign_history(ticket, generation, range, snapshot, replacing_existing)
+        {
+            seeded
+        } else {
             return;
         };
         self.pending.remove(series);
@@ -1547,6 +1563,77 @@ impl Coordinator<'_> {
             let _ = self.request_viewport_history(consumer_id, consumer_generation, viewport);
         }
         self.dispatch_deferred_history(ticket, generation);
+    }
+
+    fn install_trade_repair(
+        &mut self,
+        ticket: &HistoryTicket,
+        generation: ProviderGeneration,
+        window: HistoryRange,
+        mut snapshot: HistorySnapshot,
+    ) -> bool {
+        let series = &ticket.series;
+        // Remove the old suffix even if the provider returned no rows for it.
+        let mut bars = self
+            .engine
+            .series_snapshot(series)
+            .map_or_else(Vec::new, |current| {
+                let prefix = current.bars.partition_point(|bar| {
+                    bar.exchange_timestamp_unix_nanos < window.start_unix_nanos
+                });
+                current.bars[..prefix].to_vec()
+            });
+        snapshot
+            .bars
+            .sort_unstable_by_key(|bar| bar.exchange_timestamp_unix_nanos);
+        for mut bar in snapshot.bars {
+            if bar.exchange_timestamp_unix_nanos >= window.start_unix_nanos {
+                bar.source_sequence = bars
+                    .last()
+                    .map_or(1, |last| last.source_sequence.saturating_add(1));
+                bars.push(bar);
+            }
+        }
+        if let Some(forming) = &mut snapshot.forming {
+            forming.bar.source_sequence = bars
+                .last()
+                .map_or(1, |last| last.source_sequence.saturating_add(1));
+        }
+        snapshot.bars = bars;
+        if !self.seed_completed_history(ticket, generation, &snapshot) {
+            return false;
+        }
+        let model = self.series.trade_mut(series).expect("seeded trade series");
+        let tails = model.drain_publication();
+        let forming = tails.is_some();
+        for bar in tails.into_iter().flatten() {
+            if snapshot.bars.last().is_some_and(|last| {
+                last.exchange_timestamp_unix_nanos == bar.exchange_timestamp_unix_nanos
+            }) {
+                snapshot.bars.pop();
+            }
+            snapshot.bars.push(bar);
+        }
+        let scales =
+            crate::engine::SeriesScales::new(snapshot.price_scale, snapshot.quantity_scale);
+        let installed = self
+            .engine
+            .replace_chart_window(generation, series, scales, &snapshot.bars, forming)
+            .and_then(|_| self.engine.publish_series_snapshot(series));
+        match installed {
+            Ok(publications) => {
+                model.repair = None;
+                self.publish_installed_history(&publications);
+                true
+            }
+            Err(error) => {
+                diagnostic!(
+                    "Trade history repair failed for {}: {error}",
+                    series.instrument_id
+                );
+                false
+            }
+        }
     }
 
     fn report_trade_recovery(&mut self, ticket: &HistoryTicket) {
@@ -2169,6 +2256,7 @@ mod tests {
             provider_generation: ProviderGeneration(NonZeroU64::MIN),
             instrument: None,
             maximum_bars: 10,
+            repair: None,
             range: None,
             stop: Arc::new(AtomicBool::new(false)),
             backfill_trades: false,
