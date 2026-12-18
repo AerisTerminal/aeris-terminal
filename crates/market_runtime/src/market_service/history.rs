@@ -14,6 +14,7 @@ use super::{
 };
 use aeris_observability::diagnostic;
 
+mod intraday;
 pub(super) mod tracker;
 use tracker::{DeferredRequest, HistoryTicket, LaneKind};
 
@@ -437,7 +438,7 @@ fn fetch_trade_backfill(
 fn coalesce_history_requests(
     queued: &mut Vec<(HistoryRequest, bool)>,
     requests: &Receiver<HistoryRequest>,
-) -> bool {
+) {
     // Brief coalescing window so sibling panes restored on cold launch
     // arrive together and all paint their local disk-cache previews
     // before the first blocking network fetch begins.
@@ -449,11 +450,9 @@ fn coalesce_history_requests(
         }
         match requests.recv_timeout(remaining) {
             Ok(request) => queued.push((request, false)),
-            Err(super::RecvTimeoutError::Timeout) => break,
-            Err(super::RecvTimeoutError::Disconnected) => return false,
+            Err(super::RecvTimeoutError::Timeout | super::RecvTimeoutError::Disconnected) => break,
         }
     }
-    true
 }
 
 fn emit_history_previews(
@@ -470,7 +469,9 @@ fn emit_history_previews(
             && !queued_request.stop.load(Ordering::Acquire)
         {
             *preview_emitted = true;
-            if let Some(preview) = source.cached_snapshot(queued_request)
+            let base = intraday::base_request(std::slice::from_ref(queued_request));
+            if let Some(preview) = source.cached_snapshot(&base)
+                && let Ok(preview) = intraday::project(queued_request, &base, preview)
                 && completions
                     .send(Command::HistoryCachedPreview {
                         series: queued_request.series.clone(),
@@ -512,19 +513,14 @@ fn take_history_request(
     request
 }
 
-fn fetch_history_request(
-    source: &mut dyn HistorySource,
+fn finish_history_request(
+    result: Result<HistorySnapshot, String>,
     request: HistoryRequest,
     completions: &SyncSender<Command>,
     shutdown: &AtomicBool,
     pending_backfills: &mut std::collections::VecDeque<PendingTradeBackfill>,
 ) -> bool {
     const MAXIMUM_PENDING_TRADE_BACKFILLS: usize = 8;
-    let result = if request.stop.load(Ordering::Acquire) {
-        Err("history request cancelled before fetch".to_string())
-    } else {
-        source.fetch(&request)
-    };
     let HistoryRequest {
         series,
         provider_generation,
@@ -564,6 +560,67 @@ fn fetch_history_request(
     true
 }
 
+fn fetch_group(
+    source: &mut dyn HistorySource,
+    request: HistoryRequest,
+    queued: &mut Vec<(HistoryRequest, bool)>,
+    requests: &Receiver<HistoryRequest>,
+) -> (
+    Vec<HistoryRequest>,
+    HistoryRequest,
+    Result<HistorySnapshot, String>,
+) {
+    let mut group = vec![request];
+    let mut index = 0;
+    while index < queued.len() {
+        if intraday::siblings(&group[0], &queued[index].0) {
+            group.push(queued.remove(index).0);
+        } else {
+            index += 1;
+        }
+    }
+    let mut base = intraday::base_request(&group);
+    if group.len() > 1 {
+        // A retired pane must not cancel its siblings' replay.
+        base.stop = Arc::default();
+    }
+    let result = if base.stop.load(Ordering::Acquire) {
+        Err("history request cancelled before fetch".to_string())
+    } else {
+        source.fetch(&base)
+    };
+    // Sibling demands may arrive while the blocking network call is running.
+    // A narrower successful response cannot serve a wider or newer repair.
+    while queued.len() + group.len() < super::HISTORY_CAPACITY {
+        let Ok(next) = requests.try_recv() else { break };
+        if intraday::siblings(&base, &next) && (result.is_err() || intraday::covers(&base, &next)) {
+            group.push(next);
+        } else {
+            queued.push((next, false));
+        }
+    }
+    (group, base, result)
+}
+
+fn complete_group(
+    group: Vec<HistoryRequest>,
+    base: &HistoryRequest,
+    result: Result<HistorySnapshot, String>,
+    completions: &SyncSender<Command>,
+    shutdown: &AtomicBool,
+    pending_backfills: &mut std::collections::VecDeque<PendingTradeBackfill>,
+) -> bool {
+    // All panes see the same failure and retain their bounded tracker backoff.
+    let replies = std::iter::repeat_n(result, group.len());
+    for (request, reply) in group.into_iter().zip(replies) {
+        let projected = reply.and_then(|snapshot| intraday::project(&request, base, snapshot));
+        if !finish_history_request(projected, request, completions, shutdown, pending_backfills) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn run_history_worker(
     mut source: Box<dyn HistorySource>,
     requests: &Receiver<HistoryRequest>,
@@ -575,10 +632,7 @@ pub(super) fn run_history_worker(
     let mut queued = Vec::<(HistoryRequest, bool)>::new();
     let mut pending_backfills = std::collections::VecDeque::<PendingTradeBackfill>::new();
     let mut current_burst = 0usize;
-    loop {
-        if shutdown.load(Ordering::Acquire) {
-            return;
-        }
+    while !shutdown.load(Ordering::Acquire) {
         while queued.len() < super::HISTORY_CAPACITY {
             let Ok(request) = requests.try_recv() else {
                 break;
@@ -617,17 +671,19 @@ pub(super) fn run_history_worker(
                 }
                 Err(super::RecvTimeoutError::Disconnected) => return,
             }
-            if !coalesce_history_requests(&mut queued, requests) {
-                return;
-            }
+        }
+        if queued.iter().any(|(r, seen)| !seen && r.range.is_none()) {
+            coalesce_history_requests(&mut queued, requests);
         }
         if !emit_history_previews(source.as_mut(), &mut queued, completions) {
             return;
         }
         let request = take_history_request(&mut queued, &mut current_burst);
-        if !fetch_history_request(
-            source.as_mut(),
-            request,
+        let (group, base, result) = fetch_group(source.as_mut(), request, &mut queued, requests);
+        if !complete_group(
+            group,
+            &base,
+            result,
             completions,
             shutdown,
             &mut pending_backfills,
@@ -2402,6 +2458,152 @@ mod tests {
                 Some((10_000 * minute, 10_500 * minute)),
             ),
             Some(ViewportRefillPlan::Current)
+        );
+    }
+
+    struct Minutes(StdArc<StdMutex<Vec<BarPeriod>>>);
+    impl HistorySource for Minutes {
+        fn fetch(&mut self, request: &HistoryRequest) -> Result<HistorySnapshot, String> {
+            self.0.lock().expect("calls").push(request.series.period);
+            Ok(HistorySnapshot {
+                price_scale: 2,
+                quantity_scale: 0,
+                bars: vec![
+                    test_bar(1, 570),
+                    MarketBar {
+                        high: 109,
+                        low: 96,
+                        close: 105,
+                        volume: 4,
+                        ..test_bar(2, 574)
+                    },
+                    test_bar(3, 575),
+                    test_bar(4, 630),
+                ],
+                forming: None,
+                handoff_boundary_unix_nanos: Some(631 * 60_000_000_000 - 1),
+                backwards_exhausted: false,
+            })
+        }
+    }
+    #[test]
+    fn canonical_intraday_replay_shares_one_fetch_and_anchors_at_session_open() {
+        let calls = StdArc::new(StdMutex::new(Vec::new()));
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (out, results) = mpsc::sync_channel(2);
+        for seconds in [300, 3600] {
+            let mut request = test_history_request("session");
+            request.series.period = BarPeriod::time(seconds).expect("intraday");
+            request.ticket = super::super::fixture_history_ticket(&request.series);
+            request.instrument = Some(InstallProviderInstrument {
+                instrument_id: "session".into(),
+                contract_metadata: Some(Box::new(aeris_contracts::ProviderContractMetadata {
+                    session_hours: vec![aeris_contracts::ProviderSessionHours {
+                        weekday: 4,
+                        open_seconds: 570 * 60,
+                        close_seconds: 960 * 60,
+                        timezone: "UTC".into(),
+                    }],
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            tx.send(request).expect("queue sibling");
+        }
+        drop(tx);
+        run_history_worker(
+            Box::new(Minutes(StdArc::clone(&calls))),
+            &rx,
+            &out,
+            &AtomicBool::new(false),
+            &Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(
+            *calls.lock().expect("calls"),
+            [BarPeriod::time(60).expect("minute")]
+        );
+        for seconds in [300, 3600] {
+            let Command::HistoryCompleted(series, _, None, Ok(snapshot), _) =
+                results.try_recv().expect("pane")
+            else {
+                panic!("missing history")
+            };
+            assert_eq!(series.period, BarPeriod::time(seconds).expect("requested"));
+            let mut expected = vec![MarketBar {
+                high: 109,
+                low: 96,
+                close: 105,
+                volume: if seconds == 300 { 5 } else { 6 },
+                ..test_bar(1, 570)
+            }];
+            if seconds == 300 {
+                expected.push(test_bar(2, 575));
+            } else {
+                expected[0].close = 100;
+            }
+            assert_eq!(snapshot.bars, expected);
+            assert_eq!(
+                snapshot
+                    .forming
+                    .expect("10:30 open")
+                    .bar
+                    .exchange_timestamp_seconds,
+                630 * 60
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_intraday_failure_reaches_a_sibling_queued_during_fetch() {
+        struct Interrupted {
+            tx: Option<mpsc::SyncSender<HistoryRequest>>,
+            calls: StdArc<std::sync::atomic::AtomicUsize>,
+        }
+        impl HistorySource for Interrupted {
+            fn fetch(&mut self, request: &HistoryRequest) -> Result<HistorySnapshot, String> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                if let Some(tx) = self.tx.take() {
+                    let mut sibling = test_history_request("late");
+                    sibling.instrument.clone_from(&request.instrument);
+                    sibling.series.period = BarPeriod::time(300).expect("five minutes");
+                    sibling.ticket = super::super::fixture_history_ticket(&sibling.series);
+                    tx.send(sibling).expect("concurrent demand");
+                }
+                Err("deadline".into())
+            }
+        }
+        let (tx, rx) = mpsc::sync_channel(2);
+        let (out, results) = mpsc::sync_channel(2);
+        let mut request = test_history_request("late");
+        request.instrument = Some(InstallProviderInstrument {
+            instrument_id: "late".into(),
+            venue_id: "CME".into(),
+            ..Default::default()
+        });
+        request.series.period = BarPeriod::time(3600).expect("hour");
+        request.ticket = super::super::fixture_history_ticket(&request.series);
+        tx.send(request).expect("initial pane");
+        let calls = StdArc::new(std::sync::atomic::AtomicUsize::new(0));
+        run_history_worker(
+            Box::new(Interrupted {
+                tx: Some(tx),
+                calls: StdArc::clone(&calls),
+            }),
+            &rx,
+            &out,
+            &AtomicBool::new(false),
+            &Arc::default(),
+        );
+        for seconds in [3600, 300] {
+            assert!(
+                matches!(results.try_recv(), Ok(Command::HistoryCompleted(series, _, None, Err(detail), ticket))
+                if series.period == BarPeriod::Time { seconds } && ticket.series == series && detail == "deadline")
+            );
+        }
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            1,
+            "no sibling retry before backoff"
         );
     }
 

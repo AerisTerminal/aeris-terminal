@@ -2504,6 +2504,22 @@ mod tests {
     }
 
     #[test]
+    fn canonical_intraday_live_only_trade_anchors_at_cme_open() {
+        let mut series = rithmic_tick_series();
+        series.period = BarPeriod::time(7200).expect("two hours");
+        let mut live = TradeModel::new(&series, generation(), "CME").expect("CME");
+        live.seed_live_only(2, 0).expect("live handoff");
+        let open = "2026-02-09T23:00:00Z"
+            .parse::<chrono::DateTime<chrono::Utc>>()
+            .expect("session")
+            .timestamp_nanos_opt()
+            .expect("instant");
+        live.accept_trade(&tick_trade(1, open + 60_000_000_000, 10_100))
+            .expect("first trade");
+        assert_eq!(live.bars[0].exchange_timestamp_unix_nanos, open);
+    }
+
+    #[test]
     fn session_live_bars_follow_cme_provider_opens_across_dst() {
         use chrono::{DateTime, Utc};
         let at = |text: &str| {

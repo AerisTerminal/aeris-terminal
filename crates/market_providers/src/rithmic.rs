@@ -393,7 +393,19 @@ impl RithmicBinding {
         let sink = self.sink?;
         let event = match self.pending.take() {
             Some(event) => event,
-            None => events.try_recv().ok()?,
+            None => match events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => return None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.sink = None;
+                    return Some(ProviderEvent::bound(
+                        RITHMIC_DESCRIPTOR.id,
+                        sink.epoch,
+                        self.wire_generation.unwrap_or(sink.epoch.get().get()),
+                        ProviderEventKind::Failed("Rithmic realtime publisher closed".into()),
+                    ));
+                }
+            },
         };
         let wire_generation = event.generation();
         match self.wire_generation {

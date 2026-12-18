@@ -396,10 +396,10 @@ impl TradeModel {
 
     // The inclusive history fence also covers empty buckets. Never infer it
     // from the newest live bar, which may be separated by a trading break.
-    fn reconciled_through_bucket(&self, width: i64) -> i64 {
+    fn reconciled_through_bucket(&self) -> i64 {
         let (TradeHistoryBoundary::CoveredThrough(at) | TradeHistoryBoundary::OpaqueForming(at)) =
             self.history_boundary;
-        at.saturating_add(1).div_euclid(width).saturating_sub(1)
+        at
     }
 
     fn skipped_open_bucket(&self, at: i64, last: MarketBar, seconds: i64, live: bool) -> bool {
@@ -408,14 +408,17 @@ impl TradeModel {
             return false;
         }
         let width = seconds * 1_000_000_000;
-        let mut missing = last
-            .exchange_timestamp_unix_nanos
-            .div_euclid(width)
-            .max(self.reconciled_through_bucket(width))
-            + 1;
-        let end = at.div_euclid(width);
-        while missing < end {
-            let ms = missing * (width / 1_000_000);
+        let mut missing = self
+            .calendar
+            .intraday_bucket(
+                &self.series.instrument_id,
+                last.exchange_timestamp_unix_nanos,
+                width,
+            )
+            .1
+            .max(self.reconciled_through_bucket().saturating_add(1));
+        while missing < at {
+            let ms = missing.div_euclid(1_000_000);
             if matches!(
                 self.calendar.phase(&self.series.instrument_id, ms),
                 SessionPhase::Open | SessionPhase::AlwaysOpen | SessionPhase::Extended
@@ -428,7 +431,10 @@ impl TradeModel {
             else {
                 break;
             };
-            missing = (missing + 1).max(next.div_euclid(width / 1_000_000));
+            if next <= ms {
+                break;
+            }
+            missing = next.saturating_mul(1_000_000);
         }
         false
     }
@@ -469,12 +475,25 @@ impl TradeModel {
         seconds: i64,
         live: bool,
     ) -> Result<Option<MarketBar>, &'static str> {
-        let trade_seconds = exchange_nanos.div_euclid(1_000_000_000);
-        if trade_seconds < last.exchange_timestamp_seconds {
+        let width = seconds * 1_000_000_000;
+        if exchange_nanos < last.exchange_timestamp_unix_nanos {
             return Ok(None);
         }
-        let elapsed = trade_seconds - last.exchange_timestamp_seconds;
-        if elapsed < seconds {
+        let start = if self.series.provider_id == "rithmic"
+            && seconds < 86_400
+            && self.calendar.source_kind(&self.series.instrument_id)
+                != aeris_instruments::CalendarSourceKind::Unknown
+        {
+            self.calendar
+                .intraday_bucket(&self.series.instrument_id, exchange_nanos, width)
+                .0
+        } else {
+            exchange_nanos - (exchange_nanos - last.exchange_timestamp_unix_nanos).rem_euclid(width)
+        };
+        if start < last.exchange_timestamp_unix_nanos {
+            return Ok(None);
+        }
+        if start == last.exchange_timestamp_unix_nanos {
             // A period the provider closed is never revised by a live
             // trade; the period it caught open always is.
             if self.last_trade_sequence.is_none()
@@ -484,23 +503,11 @@ impl TradeModel {
             }
             updated_trade_bar(last, trade).map(Some)
         } else {
-            let intervals = elapsed.div_euclid(seconds);
-            if intervals >= 2 && self.skipped_open_bucket(exchange_nanos, last, seconds, live) {
+            if self.skipped_open_bucket(start, last, seconds, live) {
                 self.buffer_trade(trade)?;
                 return Err("Trade skipped an active session bucket");
             }
-            let start_seconds = last
-                .exchange_timestamp_seconds
-                .checked_add(intervals.saturating_mul(seconds))
-                .ok_or("Trade-built live timestamp overflowed")?;
-            started_trade_bar(
-                last,
-                trade,
-                start_seconds
-                    .checked_mul(1_000_000_000)
-                    .ok_or("Trade-built live timestamp overflowed")?,
-            )
-            .map(Some)
+            started_trade_bar(last, trade, start).map(Some)
         }
     }
 
@@ -640,12 +647,17 @@ impl TradeModel {
         }
         let open_nanos = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
-                let trade_seconds = exchange_nanos.div_euclid(1_000_000_000);
-                trade_seconds
-                    .div_euclid(seconds)
-                    .checked_mul(seconds)
-                    .and_then(|open| open.checked_mul(1_000_000_000))
-                    .ok_or_else(|| "Trade-built live timestamp overflowed".to_string())?
+                let width = seconds * 1_000_000_000;
+                if self.series.provider_id == "rithmic" && seconds < 86_400 {
+                    self.calendar
+                        .intraday_bucket(&self.series.instrument_id, exchange_nanos, width)
+                        .0
+                } else {
+                    exchange_nanos
+                        .div_euclid(width)
+                        .checked_mul(width)
+                        .ok_or("Trade-built live timestamp overflowed")?
+                }
             }
             TradeLiveCadence::Tick {
                 ref mut forming, ..

@@ -170,6 +170,23 @@ impl MarketCalendarService {
         })
     }
 
+    /// Shared by the Rithmic history projections and live trade handoff.
+    pub(crate) fn intraday_bucket(&self, id: &str, at: i64, width: i64) -> (i64, i64) {
+        let ms = at.div_euclid(1_000_000);
+        let session = self
+            .session_window(id, ms)
+            .filter(|window| window.open_utc_ms <= ms && ms < window.close_utc_ms);
+        let anchor = session
+            .as_ref()
+            .map_or(0, |w| w.open_utc_ms.saturating_mul(1_000_000));
+        let start = at.saturating_sub(at.saturating_sub(anchor).rem_euclid(width));
+        let end = start.saturating_add(width);
+        (
+            start,
+            session.map_or(end, |w| end.min(w.close_utc_ms.saturating_mul(1_000_000))),
+        )
+    }
+
     /// Start of the session containing a trade. Provider history uses the same
     /// opening instant for daily bars rather than the trade's arrival instant.
     #[must_use]

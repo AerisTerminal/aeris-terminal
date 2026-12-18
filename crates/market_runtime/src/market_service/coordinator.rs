@@ -793,7 +793,19 @@ impl Coordinator<'_> {
             .first_key_value()
             .map(|(at, _)| at.saturating_duration_since(now));
         if self.dirty_series.is_empty() {
-            deadline
+            // Bound drift detection latency even when heartbeat and trade lanes are idle.
+            if self.series.trade_keys().any(|key| {
+                key.provider_id == "rithmic"
+                    && matches!(key.period, aeris_market_data::BarPeriod::Time { .. })
+            }) {
+                Some(
+                    deadline
+                        .unwrap_or(Duration::from_secs(1))
+                        .min(Duration::from_secs(1)),
+                )
+            } else {
+                deadline
+            }
         } else {
             Some(deadline.map_or(COORDINATOR_TICK, |wait| wait.min(COORDINATOR_TICK)))
         }

@@ -189,7 +189,11 @@ impl ProviderChannels<'_> {
             Err(TrySendError::Full(_)) => {
                 self.coordinator_wake.report_overflow("rithmic", generation);
             }
-            Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Disconnected(_)) => {
+                diagnostic!("Rithmic realtime receiver closed at generation {generation}");
+                // Fence the entire undeliverable generation, as for a lost control event.
+                self.coordinator_wake.report_overflow("rithmic", generation);
+            }
         }
     }
 
@@ -3422,6 +3426,15 @@ mod tests {
             history_prewarm: &history_prewarm,
         };
         test(channels, published);
+    }
+
+    #[test]
+    fn closed_rithmic_event_lane_invalidates_delivery() {
+        with_test_channels(|channels, published| {
+            drop(published);
+            channels.publish_realtime(super::RithmicRealtimeEvent::Connected(7));
+            assert!(channels.coordinator_wake.overflowed("rithmic", 7));
+        });
     }
 
     #[test]
