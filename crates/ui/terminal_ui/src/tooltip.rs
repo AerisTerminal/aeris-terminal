@@ -461,7 +461,7 @@ mod tests {
         TOOLTIP_EXIT, TOOLTIP_GAP, TOOLTIP_TAIL_LENGTH, TooltipPlacement, TooltipSpec,
         tail_triangle, with_tooltip,
     };
-    use aeris_design_system::AerisTheme;
+    use aeris_design_system::{AerisTheme, RadiusToken};
     use gpui::{
         Anchor, Bounds, Context, Modifiers, MouseButton, TestAppContext, Window, div, point,
         prelude::*, px, size,
@@ -626,13 +626,12 @@ mod tests {
             TooltipPlacement::Top.tail_base(body, trigger),
             point(px(150.0), px(76.0))
         );
-        // A trigger past the body's end (the window snap moved the body) keeps the tail
-        // beside the rounded corner instead of on it: the 4px radius plus the 5px half width.
+        // After a window snap, the tail starts where the rounded corner ends.
         let far_left = Bounds::new(point(px(0.0), px(84.0)), size(px(20.0), px(20.0)));
-        assert_eq!(
-            TooltipPlacement::Top.tail_base(body, far_left),
-            point(px(109.0), px(76.0))
-        );
+        let base = TooltipPlacement::Top.tail_base(body, far_left);
+        let [start, ..] = tail_triangle(base, TooltipPlacement::Top.toward_trigger());
+        let radius = px(f32::from(RadiusToken::Df.logical_pixels()));
+        assert_eq!(start, point(body.origin.x + radius, px(76.0)));
         let side = Bounds::new(point(px(240.0), px(53.0)), size(px(20.0), px(20.0)));
         assert_eq!(
             TooltipPlacement::Left.tail_base(body, side),
