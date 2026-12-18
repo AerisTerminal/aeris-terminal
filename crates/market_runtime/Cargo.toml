@@ -27,6 +27,7 @@ sha2.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+aeris_rithmic_protocol_adapter = { path = "../adapters/rithmic_protocol", features = ["replay-fixtures"] }
 aeris_platform_runtime = { path = "../platform_runtime", features = ["live-gates"] }
 
 [lints]

@@ -7,6 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+replay-fixtures = []
 # Builds the interactive `provision_rithmic_test` binary, which prompts for a password.
 provision = ["dep:rpassword"]
 # Builds the live `rithmic_test_smoke` binary, which records live market gate evidence.

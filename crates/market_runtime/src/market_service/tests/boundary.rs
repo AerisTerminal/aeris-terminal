@@ -16,6 +16,11 @@ pub(super) struct Boundary {
 }
 
 impl Boundary {
+    pub(super) fn resume_after_sleep(&mut self, duration: std::time::Duration) {
+        self.clock.advance_wall(duration);
+        self.tick();
+    }
+
     pub(super) fn new() -> Self {
         Self::start(true)
     }

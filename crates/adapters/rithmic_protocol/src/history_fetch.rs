@@ -31,6 +31,9 @@ use aeris_provider_spi::{
 use std::collections::BTreeMap;
 use zeroize::Zeroize;
 
+#[cfg(feature = "replay-fixtures")]
+pub mod fixture;
+
 const REPLAY_TIMEOUT: Duration = Duration::from_secs(30);
 const MAXIMUM_CONTROL_MESSAGES: usize = 64;
 const MAXIMUM_REPLAY_BARS: usize = 10_000;
@@ -211,28 +214,56 @@ impl RithmicHistoryClient {
         stop: &Arc<AtomicBool>,
     ) -> Result<ProviderHistorySnapshot, String> {
         let (series, provider_generation) = identity;
-        let started = Instant::now();
         if stop.load(Ordering::Acquire) {
             return Err("Rithmic history request was cancelled".to_string());
         }
-        let mut plan = prepare_history_plan(series, provider_generation, installed, window)
+        let plan = prepare_history_plan(series, provider_generation, installed, window)
             .map_err(|error| error.0)?;
+        self.execute_plan(plan, current, window.range, stop, |client, plan, cached| {
+            client.fetch_replay_with_warm(plan, cached, provider_generation, stop)
+        })
+        .map_err(|e| e.0)
+    }
+
+    fn execute_plan(
+        &mut self,
+        mut plan: PreparedHistoryPlan,
+        current: bool,
+        range: Option<HistoryRange>,
+        stop: &Arc<AtomicBool>,
+        collect: impl FnOnce(
+            &mut Self,
+            &PreparedHistoryPlan,
+            Option<&[MarketBar]>,
+        ) -> Result<ReplayResult, HistoryPlanError>,
+    ) -> Result<ProviderHistorySnapshot, HistoryPlanError> {
+        let started = Instant::now();
         let login = self.login.current();
-        let repair = window.range.filter(|_| current);
+        let check_current = |client: &Self| {
+            if stop.load(Ordering::Acquire) || client.login.current() != login {
+                return Err(String::from("Rithmic history request was retired"));
+            }
+            Ok(())
+        };
+        let repair = range.filter(|_| current);
         plan.live_repair(repair)?;
         let cache_key = cacheable_fixed_interval_seconds(plan.interval, current);
         let cache_started = Instant::now();
-        let cached_bars = cache_key
-            .filter(|_| repair.is_none())
-            .and_then(|seconds| self.cached_prefix(&mut plan, seconds));
+        let mut cached_bars = None;
+        if let Some(seconds) = cache_key.filter(|_| repair.is_none()) {
+            if seconds == 60
+                && let Some(snapshot) = self.verified_window(&plan, seconds)
+            {
+                check_current(self)?;
+                return Ok(snapshot);
+            }
+            cached_bars = self.cached_prefix(&mut plan, seconds);
+        }
         let cache_read_ms = cache_started.elapsed().as_millis();
         let history_req_sent_ms = started.elapsed().as_millis();
-        let (bars, forming, handoff_boundary_unix_nanos) = self
-            .fetch_replay_with_warm(&plan, cached_bars.as_deref(), provider_generation, stop)
-            .map_err(|error| error.0)?;
-        if stop.load(Ordering::Acquire) || self.login.current() != login {
-            return Err("Rithmic history request was retired".into());
-        }
+        let (bars, forming, handoff_boundary_unix_nanos) =
+            collect(self, &plan, cached_bars.as_deref())?;
+        check_current(self)?;
         let history_resolved_ms = started.elapsed().as_millis();
         if let Some(interval_seconds) = cache_key {
             aeris_observability::diagnostic!(
@@ -264,15 +295,53 @@ impl RithmicHistoryClient {
         ))
     }
 
-    fn cached_prefix(
+    // Only an entirely closed, verified request can bypass the live tail.
+    fn verified_window(
         &mut self,
-        plan: &mut PreparedHistoryPlan,
+        plan: &PreparedHistoryPlan,
+        seconds: u32,
+    ) -> Option<ProviderHistorySnapshot> {
+        let FormingPlan::Bucket {
+            closed_before_unix_nanos: end,
+        } = plan.replay.forming
+        else {
+            return None;
+        };
+        let start = plan.replay.range.start_unix_nanos;
+        if plan.replay.range.end_unix_nanos != end {
+            return None;
+        }
+        let entry = self.cache_entry(plan, seconds)?;
+        if !entry
+            .verified_spans
+            .iter()
+            .any(|span| span.start <= start && end <= span.end)
+        {
+            return None;
+        }
+        let right = entry
+            .bars
+            .partition_point(|b| b.exchange_timestamp_unix_nanos < end);
+        let left = entry
+            .bars
+            .partition_point(|b| b.exchange_timestamp_unix_nanos < start)
+            .max(right.saturating_sub(plan.maximum_visible_bars));
+        let mut bars = entry.bars[left..right].to_vec();
+        for (sequence, bar) in (1..).zip(&mut bars) {
+            bar.source_sequence = sequence;
+        }
+        Some(history_snapshot(&plan.instrument, bars, None, end - 1))
+    }
+
+    fn cache_entry(
+        &mut self,
+        plan: &PreparedHistoryPlan,
         interval_seconds: u32,
-    ) -> Option<Vec<MarketBar>> {
+    ) -> Option<&crate::bar_cache::SeriesBarCache> {
         let cache = self
             .bar_cache
             .get_or_insert_with(RithmicBarCache::default_disk_backed);
-        let entry = cache.get(
+        cache.get(
             plan.instrument.descriptor.venue_id.as_str(),
             plan.instrument.descriptor.provider_symbol.as_str(),
             interval_seconds,
@@ -280,7 +349,15 @@ impl RithmicHistoryClient {
                 plan.instrument.descriptor.price_scale,
                 plan.instrument.descriptor.quantity_scale,
             ),
-        )?;
+        )
+    }
+
+    fn cached_prefix(
+        &mut self,
+        plan: &mut PreparedHistoryPlan,
+        interval_seconds: u32,
+    ) -> Option<Vec<MarketBar>> {
+        let entry = self.cache_entry(plan, interval_seconds)?;
         let tail = build_bar_cache_tail_envelope(
             plan.replay,
             interval_seconds,
@@ -764,7 +841,13 @@ fn close_transport_for_shutdown(mut transport: RithmicHistorySessionTransport) {
 }
 
 #[derive(Debug)]
-struct HistoryPlanError(String);
+pub struct HistoryPlanError(String);
+
+impl std::fmt::Display for HistoryPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 impl HistoryPlanError {
     #[cfg(test)]
@@ -830,12 +913,14 @@ impl PreparedHistoryPlan {
         );
     }
 
-    fn live_repair(&mut self, window: Option<HistoryRange>) -> Result<(), String> {
+    fn live_repair(&mut self, window: Option<HistoryRange>) -> Result<(), HistoryPlanError> {
         // A current request with an explicit range is a live repair. Never use
         // the cached prefix or the closed-only viewport handoff for this replay.
         let Some(range) = window else { return Ok(()) };
         let ChartAggregation::FixedSeconds(seconds) = self.interval.aggregation() else {
-            return Err("Expected a fixed Rithmic repair interval".into());
+            return Err(HistoryPlanError(
+                "Expected a fixed Rithmic repair interval".into(),
+            ));
         };
         let width = i64::from(seconds.get()) * NANOS_PER_SECOND;
         let closed = range.end_unix_nanos.div_euclid(width) * width;
@@ -845,7 +930,7 @@ impl PreparedHistoryPlan {
             .ok()
             .and_then(NonZeroUsize::new)
             .filter(|n| n.get() <= MAXIMUM_REPLAY_BARS)
-            .ok_or("Rithmic repair exceeds the replay limit")?;
+            .ok_or_else(|| HistoryPlanError("Rithmic repair exceeds the replay limit".into()))?;
         self.maximum_visible_bars = limit.get();
         self.replay.maximum_bars = limit;
         // Replay only whole seconds so the trigger's partial second stays buffered.

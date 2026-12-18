@@ -795,8 +795,9 @@ impl Coordinator<'_> {
         if self.dirty_series.is_empty() {
             // Bound drift detection latency even when heartbeat and trade lanes are idle.
             if self.series.trade_keys().any(|key| {
-                key.provider_id == "rithmic"
-                    && matches!(key.period, aeris_market_data::BarPeriod::Time { .. })
+                self.series
+                    .trade(key)
+                    .is_some_and(super::lifecycle::TradeModel::supports_repair)
             }) {
                 Some(
                     deadline

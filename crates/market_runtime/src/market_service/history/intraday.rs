@@ -84,7 +84,7 @@ pub(super) fn base_request(group: &[HistoryRequest]) -> HistoryRequest {
     base
 }
 
-fn fold(bars: &mut Vec<MarketBar>, mut bar: MarketBar, start: i64) -> Result<(), String> {
+fn fold(bars: &mut Vec<MarketBar>, mut bar: MarketBar, start: i64) -> Result<(), &'static str> {
     if let Some(last) = bars
         .last_mut()
         .filter(|b| b.exchange_timestamp_unix_nanos == start)
@@ -104,11 +104,33 @@ fn fold(bars: &mut Vec<MarketBar>, mut bar: MarketBar, start: i64) -> Result<(),
     Ok(())
 }
 
+// Closure padding can begin mid-candle even when a sparse page never hits
+// the row cap. Inside the requested span a missing minute can be genuine.
+fn page_start(base: &HistoryRequest, snapshot: &HistorySnapshot, forming: bool) -> Option<i64> {
+    if let Some(range) = base.range.or(base.repair) {
+        return Some(range.start_unix_nanos);
+    }
+    let first = snapshot.bars.first()?.exchange_timestamp_unix_nanos;
+    if snapshot.bars.len() + usize::from(forming) >= base.maximum_bars {
+        return Some(first);
+    }
+    let step = base.series.period.duration_nanos()?;
+    let end = snapshot.handoff_boundary_unix_nanos?.saturating_add(1);
+    let count = i64::try_from(base.maximum_bars).ok()?;
+    Some(
+        first.min(
+            end.div_euclid(step)
+                .saturating_sub(count)
+                .saturating_mul(step),
+        ),
+    )
+}
+
 pub(super) fn project(
     request: &HistoryRequest,
     base: &HistoryRequest,
     mut snapshot: HistorySnapshot,
-) -> Result<HistorySnapshot, String> {
+) -> super::HistoryResult {
     if base_seconds(request).is_none() {
         return Ok(snapshot);
     }
@@ -125,20 +147,11 @@ pub(super) fn project(
     let opaque = native.is_some_and(|f| cutoff == Some(f.bar.exchange_timestamp_unix_nanos - 1));
     let mut bars: Vec<MarketBar> = Vec::new();
     let mut last_end = 0;
-    let first = snapshot
-        .bars
-        .first()
-        .map(|bar| bar.exchange_timestamp_unix_nanos);
-    let trimmed = snapshot.bars.len() + usize::from(native.is_some()) >= base.maximum_bars;
+    let edge = page_start(base, &snapshot, native.is_some());
     for bar in snapshot.bars.into_iter().chain(native.map(|f| f.bar)) {
         let at = bar.exchange_timestamp_unix_nanos;
         let (start, end) = calendar.intraday_bucket(id, at, width);
-        if first.is_some_and(|first| start < first && trimmed)
-            || base
-                .range
-                .or(base.repair)
-                .is_some_and(|window| start < window.start_unix_nanos)
-        {
+        if edge.is_some_and(|edge| start < edge) {
             continue;
         }
         last_end = end;

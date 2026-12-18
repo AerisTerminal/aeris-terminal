@@ -376,6 +376,7 @@ dependencies = [
  "aeris_observability",
  "aeris_platform_runtime",
  "aeris_provider_spi",
+ "aeris_rithmic_protocol_adapter",
  "aeris_trading",
  "chrono",
  "chrono-tz",

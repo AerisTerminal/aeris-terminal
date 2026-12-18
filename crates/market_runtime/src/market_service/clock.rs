@@ -44,6 +44,10 @@ impl ScriptedClock {
 
     pub(crate) fn advance(&self, by: std::time::Duration) {
         *self.elapsed.lock().expect("scripted clock lock") += by;
+        self.advance_wall(by);
+    }
+
+    pub(crate) fn advance_wall(&self, by: std::time::Duration) {
         self.wall_nanos.fetch_add(
             i64::try_from(by.as_nanos()).expect("scripted interval fits i64"),
             std::sync::atomic::Ordering::Relaxed,

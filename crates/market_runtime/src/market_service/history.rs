@@ -15,6 +15,7 @@ use super::{
 use aeris_observability::diagnostic;
 
 mod intraday;
+type HistoryResult = Result<HistorySnapshot, String>;
 pub(super) mod tracker;
 use tracker::{DeferredRequest, HistoryTicket, LaneKind};
 
@@ -514,7 +515,7 @@ fn take_history_request(
 }
 
 fn finish_history_request(
-    result: Result<HistorySnapshot, String>,
+    result: HistoryResult,
     request: HistoryRequest,
     completions: &SyncSender<Command>,
     shutdown: &AtomicBool,
@@ -565,11 +566,7 @@ fn fetch_group(
     request: HistoryRequest,
     queued: &mut Vec<(HistoryRequest, bool)>,
     requests: &Receiver<HistoryRequest>,
-) -> (
-    Vec<HistoryRequest>,
-    HistoryRequest,
-    Result<HistorySnapshot, String>,
-) {
+) -> (Vec<HistoryRequest>, HistoryRequest, HistoryResult) {
     let mut group = vec![request];
     let mut index = 0;
     while index < queued.len() {
@@ -605,7 +602,7 @@ fn fetch_group(
 fn complete_group(
     group: Vec<HistoryRequest>,
     base: &HistoryRequest,
-    result: Result<HistorySnapshot, String>,
+    result: HistoryResult,
     completions: &SyncSender<Command>,
     shutdown: &AtomicBool,
     pending_backfills: &mut std::collections::VecDeque<PendingTradeBackfill>,

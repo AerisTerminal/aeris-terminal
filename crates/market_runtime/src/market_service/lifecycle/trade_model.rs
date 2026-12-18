@@ -439,11 +439,14 @@ impl TradeModel {
         false
     }
 
+    pub(in crate::market_service) fn supports_repair(&self) -> bool {
+        self.series.provider_id == "rithmic"
+            && matches!(self.cadence, TradeLiveCadence::Fixed { .. })
+            && !self.is_live_only()
+    }
+
     pub(super) fn plan_repair(&mut self) {
-        if self.series.provider_id != "rithmic"
-            || !matches!(self.cadence, TradeLiveCadence::Fixed { .. })
-            || self.is_live_only()
-        {
+        if !self.supports_repair() {
             return;
         }
         let Some(last) = self.bars.last() else { return };
