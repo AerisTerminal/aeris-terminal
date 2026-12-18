@@ -1,4 +1,5 @@
 /target/
 /.cache/
 /rithmic_proto_kit/
+/RProtocolAPI.[0-9]*
 /.cursor/
