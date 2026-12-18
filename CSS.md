@@ -313,11 +313,6 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
 
 ### Critical Button Rules
 
-- Desktop buttons with an enabled primary or secondary surface fill use a vertical gradient.
-  Blend `--text-inverse` over the fill at the top (76% light, 13% dark) and `--text-secondary`
-  at 10% at the bottom. Sidebar tool buttons use `--radius-xl`. The account and clock
-  selectors use `--radius-full`.
-
 - In Chart settings, use compact secondary pills for color values and dropdown triggers.
   Use `--radius-full`, 28px height, 8px horizontal padding and regular 12px text.
   Color and dropdown controls are 104px wide. Eight-digit hex values use 11px text and 4px
