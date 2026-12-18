@@ -75,7 +75,9 @@ impl SeriesBarCache {
             self.bars.drain(..excess);
             let start = self.bars[0].exchange_timestamp_unix_nanos;
             self.verified_spans.retain(|s| s.end > start);
-            self.verified_spans[0].start = start;
+            if let Some(first) = self.verified_spans.first_mut() {
+                first.start = first.start.max(start);
+            }
         }
         let excess = self
             .verified_spans
@@ -403,6 +405,30 @@ mod tests {
             close,
             volume: 10,
         }
+    }
+
+    fn prune_with_unverified_rows(mut cache: SeriesBarCache) -> SeriesBarCache {
+        cache.bars = (2..=2_001).map(|s| sample_bar(s, 10_000)).collect();
+        cache.replace(1_000_000_000..2_000_000_000, &[sample_bar(1, 10_000)]);
+        assert_eq!(cache.bars.len(), MAXIMUM_CACHED_BARS_PER_SERIES);
+        assert_eq!(cache.bars[0].exchange_timestamp_seconds, 2);
+        cache
+    }
+
+    #[test]
+    fn pruning_removes_all_expired_spans() {
+        let cache = prune_with_unverified_rows(SeriesBarCache::default());
+        assert_eq!(cache.verified_spans, [] as [Range<i64>; 0]);
+    }
+
+    #[test]
+    fn pruning_preserves_the_unverified_leading_gap() {
+        let later = 3_000_000_000..4_000_000_000;
+        let cache = prune_with_unverified_rows(SeriesBarCache {
+            verified_spans: vec![later.clone()],
+            ..Default::default()
+        });
+        assert_eq!(cache.verified_spans, [later]);
     }
 
     #[test]
