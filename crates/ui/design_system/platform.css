@@ -41,7 +41,7 @@
   /* Surfaces */
   --surface-primary: #ffffff;
   --surface-secondary: #f5f5f5;
-  --bg-page-body: #dedede;
+  --bg-page-body: var(--surface-secondary);
   --overlay: transparent;
   --page-background: var(--bg-page-body);
 

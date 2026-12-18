@@ -612,7 +612,6 @@ mod tests {
         assert_rgb8_entries(&[
             (light.surface_primary, [255, 255, 255]),
             (light.surface_secondary, [0xf5; 3]),
-            (light.bg_page_body, [0xde; 3]),
             (light.border_primary, [0xc3, 0xc3, 0xc3]),
             (light.border_primary_hover, [0x9b, 0x9b, 0x9b]),
             (light.border_secondary, [0xc3, 0xc3, 0xc3]),
@@ -658,6 +657,7 @@ mod tests {
         assert_light_palette(&light);
         assert_dark_palette(&dark);
         assert_eq!(light.page_background, light.bg_page_body);
+        assert_eq!(light.bg_page_body, light.surface_secondary);
         assert_eq!(dark.page_background, dark.bg_page_body);
         assert_eq!(light.overlay, ThemeColor::from_rgba8(0, 0, 0, 0));
         assert_eq!(dark.overlay, ThemeColor::from_rgba8(0, 0, 0, 0x99));
