@@ -531,7 +531,7 @@ pub enum RadiusToken {
     Xs,
     /// `--radius-sm`: 2px.
     Sm,
-    /// `--radius-df`: 4px, the default button, input, tooltip and menu-row radius.
+    /// `--radius-df`: 3px, the default button, input, tooltip and menu-row radius.
     Df,
     /// `--radius-lg`: 4px.
     Lg,
@@ -937,7 +937,7 @@ mod tests {
         let scale = [
             (RadiusToken::Xs, 1, "--radius-xs"),
             (RadiusToken::Sm, 2, "--radius-sm"),
-            (RadiusToken::Df, 4, "--radius-df"),
+            (RadiusToken::Df, 3, "--radius-df"),
             (RadiusToken::Lg, 4, "--radius-lg"),
             (RadiusToken::Xl, 6, "--radius-xl"),
             (RadiusToken::Full, 9999, "--radius-full"),

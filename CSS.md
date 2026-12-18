@@ -113,7 +113,7 @@ tokens outside this block.
   /* Radius */
   --radius-xs: 1px;
   --radius-sm: 2px;
-  --radius-df: 4px;
+  --radius-df: 3px;
   --radius-lg: 4px;
   --radius-xl: 6px;
   --radius-full: 9999px;
@@ -289,7 +289,7 @@ both themes:
 ## 5. Buttons & Links
 
 Seven button variants, and no others. All buttons share: `1px` (`--border-width`) border,
-`--radius-df` (`4px`) corners, `150ms` transitions, no shadow, Medium (`500`) label weight, and
+`--radius-df` (`3px`) corners, `150ms` transitions, no shadow, Medium (`500`) label weight, and
 `--ring-primary` border on `:focus-visible`.
 
 | Variant | Rest | Hover | Press / Open | Disabled | Use For |
@@ -344,7 +344,7 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
   - **Disabled (`aria-disabled="true"` / `:disabled`)**: both text AND icon sit on `--text-tertiary`
     with `cursor: not-allowed`, no hover fill, and skipped by keyboard/click handlers.
   - **Danger (`.ui-menu-item-danger`)**: `--text-danger` on both text and icon.
-  - **Row corners**: `--radius-df` (`4px`). **Shortcuts**: `--text-tertiary`. **Group labels**:
+  - **Row corners**: `--radius-df` (`3px`). **Shortcuts**: `--text-tertiary`. **Group labels**:
     `--text-secondary`, Regular (`400`), `12px`.
 
 ---
@@ -382,14 +382,14 @@ Seven button variants, and no others. All buttons share: `1px` (`--border-width`
   - Secondary dialog: `--surface-secondary` + `--border-secondary`, Cancel uses `.button-secondary`.
 - **Form inputs & selects**:
   - Sit on `--surface-secondary` with `--border-secondary` (hover: `--border-secondary-hover`),
-    `--radius-df` (`4px`), `--text-primary` value, `--text-secondary` placeholder, and
+    `--radius-df` (`3px`), `--text-primary` value, `--text-secondary` placeholder, and
     `--ring-primary` focus border.
   - Invalid (`aria-invalid="true"`): `--danger` border + `3px` `--danger-ring` halo (overrides
     focus outline).
   - Disabled: `--disabled-bg` fill, `--text-tertiary` text & icon, `cursor: not-allowed`.
 - **Tooltips (`.ui-tooltip`)**:
   - Strictly **inverse** of the active theme's primary surface and primary text, **no border**, and
-    **`--radius-df` (`4px`)** corners:
+    **`--radius-df` (`3px`)** corners:
     - Light theme: `#141414` background, `#eeeeee` text.
     - Dark theme: `#ffffff` background, `#222222` text.
 
@@ -532,7 +532,7 @@ footprint tokens):
 |---|---|---|
 | `--radius-xs` | `1px` | Chart bar tops. |
 | `--radius-sm` | `2px` | Small chart marks (not candles — candle bodies are square). |
-| `--radius-df` | `4px` | Default radius everywhere: buttons, inputs, tooltips, segmented controls, menu rows, icon tiles. |
+| `--radius-df` | `3px` | Default radius everywhere: buttons, inputs, tooltips, segmented controls, menu rows, icon tiles. |
 | `--radius-lg` | `4px` | Inner tiles, chart tiles, inset windows. |
 | `--radius-xl` | `6px` | Cards, panels, menus, popovers, dialogs, product windows. |
 | `--radius-full` | `9999px` | Pills, dots, avatars, toggle tracks, and track tabs (track + each tab). |
