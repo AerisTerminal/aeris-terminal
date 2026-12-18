@@ -1515,7 +1515,7 @@ impl AccountService {
             );
             return Ok(false);
         };
-        Ok(self.commit_login(
+        let committed = self.commit_login(
             generation,
             LoginMaterial {
                 account_id: &account_id,
@@ -1524,7 +1524,11 @@ impl AccountService {
                 id_token: CachedIdToken::from_verified(&tokens),
             },
             &vault,
-        ))
+        );
+        if committed {
+            self.spawn_session_worker(generation, SESSION_REFRESH_INTERVAL);
+        }
+        Ok(committed)
     }
 
     #[cfg(test)]
@@ -1617,8 +1621,6 @@ impl AccountService {
             generation,
             AccountDetail::SignedIn,
         );
-        drop(state);
-        self.spawn_session_worker(generation, SESSION_REFRESH_INTERVAL);
         true
     }
 
