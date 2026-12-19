@@ -669,12 +669,12 @@ pub(super) const MIGRATIONS: &[Migration] = &[
 ];
 
 pub(crate) fn preflight_existing_database(path: &Path) -> Result<(), StoreError> {
-    preflight_with_copy(path, copy_database_files)
+    preflight_with_copy(path, copy_main_database)
 }
 
 pub(super) fn preflight_with_copy(
     path: &Path,
-    copy: impl FnOnce(&Path, &Path) -> std::io::Result<PathBuf>,
+    copy: impl FnMut(&Path, &Path) -> std::io::Result<PathBuf>,
 ) -> Result<(), StoreError> {
     const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
     let mut header = [0_u8; SQLITE_HEADER.len()];
@@ -704,7 +704,7 @@ pub(super) fn preflight_with_copy(
             format_args!("scratch directory could not be created: {error}"),
         )
     })?;
-    let checked = copy(path, &scratch)
+    let checked = copy_database_files(path, &scratch, copy)
         .map_err(|error| preflight_unavailable(path, error))
         .and_then(|copy| preflight_database_copy(path, &copy));
     if let Err(error) = remove_preflight_scratch(&scratch, file_name) {
@@ -716,10 +716,7 @@ pub(super) fn preflight_with_copy(
     checked
 }
 
-/// Copies the database file and its SQLite sidecars into `scratch` and returns the copy's
-/// path. The original is never opened through SQLite: even a read-only connection to a
-/// WAL database creates `-wal` and `-shm` files beside it.
-pub(super) fn copy_database_files(database: &Path, scratch: &Path) -> std::io::Result<PathBuf> {
+pub(super) fn copy_main_database(database: &Path, scratch: &Path) -> std::io::Result<PathBuf> {
     use std::io;
 
     let file_name = database
@@ -728,25 +725,77 @@ pub(super) fn copy_database_files(database: &Path, scratch: &Path) -> std::io::R
     let copy = scratch.join(file_name);
     fs::copy(database, &copy)
         .map_err(|error| io::Error::new(error.kind(), format!("database copy failed: {error}")))?;
-    for name in sqlite_copy_names(file_name).into_iter().skip(1) {
-        let source = database.with_file_name(&name);
-        match fs::metadata(&source) {
-            Ok(metadata) if metadata.is_file() => {
-                fs::copy(&source, scratch.join(name)).map_err(|error| {
-                    io::Error::new(error.kind(), format!("sidecar copy failed: {error}"))
-                })?;
+    Ok(copy)
+}
+
+type FileStamp = (u64, std::time::SystemTime);
+
+fn file_stamp(metadata: &fs::Metadata) -> std::io::Result<FileStamp> {
+    if !metadata.is_file() {
+        return Err(std::io::Error::other(
+            "database or sidecar is not a regular file",
+        ));
+    }
+    Ok((metadata.len(), metadata.modified()?))
+}
+
+fn sidecar_stamp(path: &Path) -> std::io::Result<Option<FileStamp>> {
+    match fs::metadata(path) {
+        Ok(metadata) => file_stamp(&metadata).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Never open the original through SQLite. A final checkpoint can move committed
+/// pages from WAL to main, so any change invalidates the entire scratch image.
+pub(super) fn copy_database_files(
+    database: &Path,
+    scratch: &Path,
+    mut copy_main: impl FnMut(&Path, &Path) -> std::io::Result<PathBuf>,
+) -> std::io::Result<PathBuf> {
+    use std::io;
+    let name = database
+        .file_name()
+        .ok_or_else(|| io::Error::other("missing database name"))?;
+    let [_, wal, shm] = sqlite_copy_names(name);
+    let paths = [database.with_file_name(&wal), database.with_file_name(&shm)];
+    for attempt in 0..3 {
+        if attempt > 0 {
+            remove_preflight_scratch(scratch, name)?;
+            fs::create_dir(scratch)?;
+        }
+        let before = file_stamp(&fs::metadata(database)?)?;
+        let sidecars = [sidecar_stamp(&paths[0])?, sidecar_stamp(&paths[1])?];
+        let copy = copy_main(database, scratch)?;
+        let mut stable = fs::metadata(&copy)?.len() == before.0;
+        for ((source, destination), expected) in paths.iter().zip([&wal, &shm]).zip(sidecars) {
+            let Some(stamp) = expected else { continue };
+            let mut file = match fs::File::open(source) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    stable = false;
+                    break;
+                }
+                Err(error) => return Err(error),
+            };
+            if file_stamp(&file.metadata()?)? != stamp {
+                stable = false;
+                break;
             }
-            Ok(_) => return Err(io::Error::other("database sidecar is not a regular file")),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(io::Error::new(
-                    error.kind(),
-                    format!("sidecar could not be inspected: {error}"),
-                ));
-            }
+            let mut target = fs::File::create_new(scratch.join(destination))?;
+            stable &= io::copy(&mut file, &mut target)? == stamp.0;
+        }
+        if stable
+            && sidecars == [sidecar_stamp(&paths[0])?, sidecar_stamp(&paths[1])?]
+            && before == file_stamp(&fs::metadata(database)?)?
+        {
+            return Ok(copy);
         }
     }
-    Ok(copy)
+    Err(io::Error::other(
+        "database or sidecars changed during all three snapshot attempts",
+    ))
 }
 
 pub(super) const PREFLIGHT_SCRATCH: &str = "preflight";

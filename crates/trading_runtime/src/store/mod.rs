@@ -1999,6 +1999,37 @@ mod tests {
     }
 
     #[test]
+    fn preflight_retries_when_checkpoint_removes_wal_after_main_copy() {
+        let path = temporary_database("checkpoint-during-copy");
+        let connection = Connection::open(&path).expect("open fixture");
+        create_schema_at(&connection, SCHEMA_VERSION);
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .expect("WAL mode");
+        connection
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .expect("commit to WAL");
+        let wal =
+            path.with_file_name(sqlite_copy_names(path.file_name().expect("name"))[1].clone());
+        assert!(wal.is_file());
+        let mut writer = Some(connection);
+        let result = preflight_with_copy(&path, |source, scratch| {
+            let copy = copy_main_database(source, scratch)?;
+            if let Some(connection) = writer.take() {
+                // Last close checkpoints the new version and removes both sidecars.
+                drop(connection);
+                assert!(!wal.exists());
+            }
+            Ok(copy)
+        });
+        assert!(
+            matches!(result, Err(StoreError::NewerSchema { found, .. }) if found == SCHEMA_VERSION + 1),
+            "{result:?}"
+        );
+        fs::remove_dir_all(path.parent().expect("parent")).expect("fixture cleanup");
+    }
+
+    #[test]
     fn preflight_never_changes_an_existing_wal_database_or_its_sidecars() {
         let path = temporary_database("wal-preflight");
         let connection = Connection::open(&path).expect("fixture opens");

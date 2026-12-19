@@ -2558,10 +2558,7 @@ fn last_service_drop_releases_owner_even_with_external_listeners() {
     remaining.status().expect("remaining service still works");
     drop(remaining);
     // The owner is the sole holder of the sink. Its drop disconnects the probe.
-    assert_eq!(
-        released.recv_timeout(Duration::from_secs(5)),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    );
+    assert_eq!(released.try_recv(), Err(mpsc::TryRecvError::Disconnected));
     assert_eq!(
         feed.push(MarketFeedEvent::Terms(terms())),
         Err(MarketFeedError::Unavailable)

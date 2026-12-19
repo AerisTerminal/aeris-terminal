@@ -1580,6 +1580,18 @@ impl Drop for TradingRuntime {
     fn drop(&mut self) {
         self.stopping.store(true, Ordering::Release);
         self.venue_inbox.wake_stopped();
+        // TradingService drops its command sender before its runtime. Drain the
+        // disconnected queue and close the writer before the reader drops.
+        if let Some(worker) = self
+            .worker
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            && worker.thread().id() != thread::current().id()
+            && worker.join().is_err()
+        {
+            aeris_observability::diagnostic!("trading owner panicked during final drop");
+        }
     }
 }
 

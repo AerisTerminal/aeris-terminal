@@ -1,8 +1,8 @@
 use super::StoreError;
 use super::schema::{
-    PREFLIGHT_SCRATCH, READINESS_SCRATCH, copy_database_files, is_migration_backup,
-    is_owned_scratch_name, scratch_directory, scratch_prefix, sqlite_copy_names,
-    sweep_stale_scratch_directories,
+    PREFLIGHT_SCRATCH, READINESS_SCRATCH, copy_database_files, copy_main_database,
+    is_migration_backup, is_owned_scratch_name, scratch_directory, scratch_prefix,
+    sqlite_copy_names, sweep_stale_scratch_directories,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -61,7 +61,7 @@ impl ReadinessDatabaseCopy {
             scratch,
         };
         if database.exists() {
-            copy_database_files(database, &copy.scratch)
+            copy_database_files(database, &copy.scratch, copy_main_database)
                 .map_err(|error| StoreError::Other(format!("trading readiness {error}")))?;
         }
         Ok(copy)
