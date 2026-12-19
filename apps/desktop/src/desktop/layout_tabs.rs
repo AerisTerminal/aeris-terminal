@@ -370,6 +370,7 @@ impl TerminalApp {
                 )
             },
         );
+        self.disarm_drawing_tool(cx);
         let workspace = self.tabs.active_mut();
         workspace.saved_layout_id = copy;
         workspace.label = label;

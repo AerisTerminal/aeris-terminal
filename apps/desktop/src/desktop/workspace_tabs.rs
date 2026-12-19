@@ -180,6 +180,22 @@ impl TerminalApp {
         surface: &Entity<WorkspaceSurface>,
         cx: &mut Context<Self>,
     ) {
+        // The engine decides when placement ends (freehand stays armed).
+        if self.chrome.tool_menu().armed != DrawingToolChoice::Cursor
+            && self
+                .tabs
+                .active()
+                .panes
+                .iter()
+                .any(|pane| pane.surface == *surface)
+            && surface
+                .read(cx)
+                .chart
+                .as_ref()
+                .is_some_and(|chart| chart.read(cx).drawing_tool().is_none())
+        {
+            self.disarm_drawing_tool(cx);
+        }
         let (pending_default, dirty) = surface.update(cx, |surface, _| {
             (
                 surface.take_pending_drawing_tool_default(),
@@ -693,11 +709,14 @@ impl TerminalApp {
     }
 
     pub(super) fn set_workspace_resource_class(
-        &self,
+        &mut self,
         workspace_index: usize,
         resource_class: ConsumerResourceClass,
         cx: &mut Context<Self>,
     ) {
+        if resource_class == ConsumerResourceClass::Background {
+            self.disarm_drawing_tool(cx);
+        }
         if let Some(workspace) = self.tabs.get(workspace_index) {
             for pane in &workspace.panes {
                 pane.surface.update(cx, |surface, surface_cx| {
@@ -824,12 +843,41 @@ impl TerminalApp {
         self.saved.drawing_tool_default(kind).map(str::to_string)
     }
 
+    pub(super) fn disarm_drawing_tool(&mut self, cx: &mut Context<Self>) {
+        if self.chrome.tool_menu().armed == DrawingToolChoice::Cursor {
+            return;
+        }
+        self.chrome
+            .tool_menu_mut()
+            .record(DrawingToolChoice::Cursor);
+        for pane in self.tabs.iter().flat_map(|tab| &tab.panes) {
+            // Leave the completing chart's newly opened text editor intact.
+            if pane
+                .surface
+                .read(cx)
+                .chart
+                .as_ref()
+                .is_some_and(|chart| chart.read(cx).drawing_tool().is_some())
+            {
+                pane.surface.update(cx, |surface, cx| {
+                    surface.select_drawing_tool(DrawingToolChoice::Cursor, None, cx);
+                });
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn select_drawing_tool_on_active_workspace(
         &mut self,
         tool: DrawingToolChoice,
         cx: &mut Context<Self>,
     ) {
         self.end_drawing_toolbar_color_edit(cx);
+        if tool == DrawingToolChoice::Cursor {
+            self.disarm_drawing_tool(cx);
+            self.close_drawing_tool_menu(cx);
+            return;
+        }
         self.chrome.tool_menu_mut().record(tool);
         cx.notify();
         let default_options = self.drawing_tool_default_options(tool);
@@ -845,8 +893,7 @@ impl TerminalApp {
                 surface.select_drawing_tool(tool, default_options.as_deref(), surface_cx);
             });
         }
-        if tool != DrawingToolChoice::Cursor
-            && !self.chrome.preferences().drawings.shown()
+        if !self.chrome.preferences().drawings.shown()
             && panes
                 .iter()
                 .any(|surface| surface.read(cx).chart_drawings_shown(cx))
@@ -2247,21 +2294,15 @@ impl TerminalApp {
         &self,
         terminal: &Entity<Self>,
         window: &Window,
-        cx: &App,
+        _cx: &App,
     ) -> Option<AnyElement> {
         if !self.chrome.tool_menu().is_open() {
             return None;
         }
-        let active_tool = self
-            .active_surface()
-            .read(cx)
-            .drawing_toolbar_state(cx)
-            .active_tool;
         drawing_tool_menu_layer(
             terminal,
             self.chrome.tool_menu(),
             &self.chrome.preferences().drawing_favorites,
-            active_tool,
             window,
             &self.theme,
         )
@@ -2879,6 +2920,9 @@ impl TerminalApp {
             TabClose::NotOpen => return,
             TabClose::Remove { next_active_id } => next_active_id,
         };
+        if self.tabs.active().id == tab_id {
+            self.disarm_drawing_tool(cx);
+        }
         // Publishes the closing tab's last drawing edits while its layout still has a tab.
         self.sync_layout_drawings(cx);
         let Some(removed) = self.tabs.remove(tab_id, next_active_id) else {
@@ -3097,9 +3141,7 @@ impl TerminalApp {
             (
                 product,
                 source.interval,
-                self.chrome
-                    .tool_menu()
-                    .armed_choice(source.drawing_toolbar_state(cx).active_tool),
+                self.chrome.tool_menu().armed,
                 source.chrome.side_panels(),
                 source.chrome.side_panel_size(),
             )
@@ -3650,6 +3692,9 @@ impl TerminalApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.keystroke.key.eq_ignore_ascii_case("escape") {
+            self.disarm_drawing_tool(cx);
+        }
         if self.modal_key_down(event, window, cx) {
             return;
         }

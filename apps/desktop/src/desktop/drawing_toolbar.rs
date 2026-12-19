@@ -7,8 +7,6 @@ use assets::DrawingIcon as Glyph;
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct DrawingToolbarState {
     pub(super) availability: DrawingToolbarAvailability,
-    /// The armed Aeris Charts tool; `None` is the cursor.
-    pub(super) active_tool: Option<ChartDrawingKind>,
     pub(super) drawing_count: usize,
     pub(super) selection: DrawingToolbarSelection,
     pub(super) selected_locked: bool,
@@ -40,7 +38,6 @@ impl DrawingToolbarState {
         };
         Self {
             availability: DrawingToolbarAvailability::Available,
-            active_tool: chart.drawing_tool(),
             drawing_count: chart.drawing_count(),
             selection,
             selected_locked: chart.selected_drawing_locked(),
@@ -635,9 +632,9 @@ fn drawing_tool_group_of(choice: DrawingToolChoice) -> Option<usize> {
         .position(|group| group.entry(choice).is_some())
 }
 
-/// Sidebar presentation memory: the tool each group slot shows (its most recently chosen one)
-/// and the open group flyout. The armed tool itself is always read back from Aeris Charts.
+/// The terminal owns one transient tool choice across panes. Recent choices only label slots.
 pub(super) struct DrawingToolMenu {
+    pub(super) armed: DrawingToolChoice,
     recent: [DrawingToolChoice; DRAWING_TOOL_GROUP_COUNT],
     open: Option<usize>,
     slot_bounds: [Option<Bounds<Pixels>>; DRAWING_TOOL_GROUP_COUNT],
@@ -646,6 +643,7 @@ pub(super) struct DrawingToolMenu {
 impl Default for DrawingToolMenu {
     fn default() -> Self {
         Self {
+            armed: DrawingToolChoice::Cursor,
             recent: std::array::from_fn(|group| DRAWING_TOOL_GROUPS[group].first().choice),
             open: None,
             slot_bounds: [None; DRAWING_TOOL_GROUP_COUNT],
@@ -654,8 +652,9 @@ impl Default for DrawingToolMenu {
 }
 
 impl DrawingToolMenu {
-    /// Makes `choice` its group's slot tool and closes the flyout.
+    /// Arms `choice`, updates its group slot and closes the flyout.
     pub(super) fn record(&mut self, choice: DrawingToolChoice) {
+        self.armed = choice;
         if let Some(group) = drawing_tool_group_of(choice) {
             self.recent[group] = choice;
         }
@@ -680,21 +679,6 @@ impl DrawingToolMenu {
         let moved = self.slot_bounds[group] != Some(bounds);
         self.slot_bounds[group] = Some(bounds);
         moved && self.open == Some(group)
-    }
-
-    /// The toolbar command matching the tool Aeris Charts has armed. The engine reports the
-    /// icon-stamp kind without its stamp, which the toolbar chose most recently.
-    pub(super) fn armed_choice(&self, active: Option<ChartDrawingKind>) -> DrawingToolChoice {
-        match active {
-            None => DrawingToolChoice::Cursor,
-            Some(ChartDrawingKind::IconStamp) => self
-                .recent
-                .iter()
-                .copied()
-                .find(|choice| matches!(choice, DrawingToolChoice::Stamp(_)))
-                .unwrap_or(DrawingToolChoice::Stamp(ChartDrawingStamp::ALL[0])),
-            Some(kind) => DrawingToolChoice::Kind(kind),
-        }
     }
 
     /// The tool a slot shows: the armed tool when it belongs to the group, otherwise the group's
@@ -836,7 +820,7 @@ pub(super) struct DrawingSidebar<'a> {
 
 impl DrawingToolMenu {
     fn slots(&self, state: DrawingToolbarState) -> impl Iterator<Item = DrawingToolSlot> + '_ {
-        let armed = self.armed_choice(state.active_tool);
+        let armed = self.armed;
         (0..DRAWING_TOOL_GROUP_COUNT).map(move |group| DrawingToolSlot {
             group,
             entry: self.shown(group, armed),
@@ -1017,14 +1001,13 @@ pub(super) fn drawing_tool_menu_layer(
     terminal: &Entity<TerminalApp>,
     menu: &DrawingToolMenu,
     favorites: &chart_chrome::DrawingFavorites,
-    active_tool: Option<ChartDrawingKind>,
     window: &Window,
     theme: &AerisTheme,
 ) -> Option<AnyElement> {
     let index = menu.open?;
     let trigger = menu.slot_bounds[index]?;
     let group = &DRAWING_TOOL_GROUPS[index];
-    let armed = menu.armed_choice(active_tool);
+    let armed = menu.armed;
     let viewport = window.viewport_size();
     let panel_size = size(
         px(DRAWING_TOOL_MENU_WIDTH),
@@ -1246,7 +1229,7 @@ pub(super) fn drawing_favorites_toolbar_layer(
     if entries.is_empty() {
         return None;
     }
-    let armed = toolbar.menu.armed_choice(toolbar.state.active_tool);
+    let armed = toolbar.menu.armed;
     let enabled = toolbar.state.availability == DrawingToolbarAvailability::Available;
     let panel_size = floating_toolbar_size(entries.len(), theme.dimensions.border_width);
     let viewport = toolbar.viewport;
@@ -1652,7 +1635,7 @@ mod tests {
         );
 
         menu.record(DrawingToolChoice::Kind(ChartDrawingKind::Pitchfan));
-        let armed = menu.armed_choice(Some(ChartDrawingKind::FibonacciWedge));
+        let armed = DrawingToolChoice::Kind(ChartDrawingKind::FibonacciWedge);
         assert_eq!(
             menu.shown(lines, armed).choice,
             DrawingToolChoice::Kind(ChartDrawingKind::Pitchfan)
@@ -1661,21 +1644,6 @@ mod tests {
             menu.shown(fibonacci, armed).choice,
             DrawingToolChoice::Kind(ChartDrawingKind::FibonacciWedge)
         );
-    }
-
-    #[test]
-    fn the_armed_icon_stamp_reads_back_as_the_last_chosen_stamp() {
-        let mut menu = DrawingToolMenu::default();
-        assert_eq!(
-            menu.armed_choice(Some(ChartDrawingKind::IconStamp)),
-            DrawingToolChoice::Stamp(ChartDrawingStamp::ALL[0])
-        );
-        menu.record(DrawingToolChoice::Stamp(ChartDrawingStamp::Bolt));
-        assert_eq!(
-            menu.armed_choice(Some(ChartDrawingKind::IconStamp)),
-            DrawingToolChoice::Stamp(ChartDrawingStamp::Bolt)
-        );
-        assert_eq!(menu.armed_choice(None), DrawingToolChoice::Cursor);
     }
 
     #[test]

@@ -3571,6 +3571,90 @@ mod timeframe_input {
         )
     }
 
+    // Route real pointer events directly to each chart without desktop overlays.
+    struct Plot(Entity<AerisChartView>);
+    impl Render for Plot {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().size_full().child(self.0.clone())
+        }
+    }
+    fn click_chart(pane: &Entity<WorkspaceSurface>, cx: &mut VisualTestContext) {
+        let chart = cx.read(|cx| pane.read(cx).chart.clone().expect("mounted chart"));
+        cx.update(|window, cx| window.replace_root(cx, |_, _| Plot(chart)));
+        cx.run_until_parked();
+        let hit = point(px(250.0), px(210.0));
+        cx.simulate_mouse_move(hit, None, gpui::Modifiers::none());
+        cx.simulate_click(hit, gpui::Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn drawing_exit_reaches_every_pane(cx: &mut TestAppContext) {
+        let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+        let (fixture, cx) = split_chart_fixture(cx);
+        let terminal = &fixture.terminal;
+        cx.simulate_resize(gpui::size(px(1280.0), px(800.0)));
+        publish_snapshot(&fixture.first, cx);
+        publish_snapshot(&fixture.second, cx);
+        let select = |choice, cx: &mut VisualTestContext| {
+            update_terminal(terminal, cx, |app, _, cx| {
+                app.select_drawing_tool_on_active_workspace(choice, cx);
+            });
+            cx.run_until_parked();
+        };
+        let check = |pane: &Entity<WorkspaceSurface>, count, tool, cx: &mut VisualTestContext| {
+            cx.read(|cx| {
+                let surface = pane.read(cx);
+                let chart = surface.chart.as_ref().expect("mounted chart").read(cx);
+                assert_eq!(chart.drawing_count(), count);
+                assert_eq!(chart.drawing_tool(), tool);
+                assert_eq!(
+                    terminal.read(cx).chrome.tool_menu().armed,
+                    tool.map_or(DrawingToolChoice::Cursor, DrawingToolChoice::Kind)
+                );
+            });
+        };
+        let line = ChartDrawingKind::HorizontalLine;
+        select(DrawingToolChoice::Kind(line), cx);
+        check(&fixture.second, 0, Some(line), cx);
+        click_chart(&fixture.first, cx);
+        check(&fixture.first, 1, None, cx);
+        click_chart(&fixture.second, cx);
+        check(&fixture.second, 0, None, cx);
+        for escape in [true, false] {
+            select(DrawingToolChoice::Kind(ChartDrawingKind::TrendLine), cx);
+            click_chart(&fixture.first, cx);
+            check(&fixture.first, 1, Some(ChartDrawingKind::TrendLine), cx);
+            if escape {
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            } else {
+                select(DrawingToolChoice::Cursor, cx);
+            }
+            check(&fixture.first, 1, None, cx);
+            check(&fixture.second, 0, None, cx);
+        }
+        select(DrawingToolChoice::Kind(line), cx);
+        let id = cx.read(|cx| terminal.read(cx).tabs.active().id);
+        update_terminal(terminal, cx, |app, window, cx| {
+            app.add_workspace("Second", window, cx)
+        })
+        .expect("second layout");
+        let other = cx.read(|cx| terminal.read(cx).active_surface());
+        publish_snapshot(&other, cx);
+        click_chart(&other, cx);
+        check(&other, 0, None, cx);
+        check(&fixture.first, 1, None, cx);
+        select(DrawingToolChoice::Kind(line), cx);
+        update_terminal(terminal, cx, |app, window, cx| {
+            app.select_workspace_id(id, window, cx);
+        });
+        cx.run_until_parked();
+        click_chart(&fixture.second, cx);
+        check(&fixture.second, 0, None, cx);
+        check(&other, 0, None, cx);
+    }
+
     fn chart_range(
         surface: &Entity<WorkspaceSurface>,
         cx: &mut VisualTestContext,

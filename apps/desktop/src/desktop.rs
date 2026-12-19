@@ -850,6 +850,7 @@ fn elapsed_nanos(started: Instant) -> u64 {
 /// The chart state a surface last observed, so only a change redraws the surface.
 #[derive(Clone, Copy, Debug, Default)]
 struct ObservedChart {
+    drawing_tool: Option<ChartDrawingKind>,
     clock_revision: u64,
     /// A selection change redraws the terminal's drawing toolbar.
     selected_drawing: Option<ChartDrawingId>,
@@ -2949,6 +2950,11 @@ fn observe_chart(chart: Option<&Entity<AerisChartView>>, cx: &mut Context<Worksp
             let clock_revision = chart.read(cx).clock_revision();
             if clock_revision != app.observed_chart.clock_revision {
                 app.observed_chart.clock_revision = clock_revision;
+                cx.notify();
+            }
+            let tool = chart.read(cx).drawing_tool();
+            if tool != app.observed_chart.drawing_tool {
+                app.observed_chart.drawing_tool = tool;
                 cx.notify();
             }
             let selected_drawing = chart.read(cx).selected_drawing_id();

@@ -1934,14 +1934,10 @@ impl WorkspaceSurface {
         if self.chrome.is_overlay_closing() {
             return false;
         }
-        if self.drawing_toolbar_state(cx).active_tool == Some(ChartDrawingKind::Text) {
-            return false;
-        }
-        if self
-            .chart
-            .as_ref()
-            .is_some_and(|chart| chart.read(cx).is_editing_text())
-        {
+        if self.chart.as_ref().is_some_and(|chart| {
+            let chart = chart.read(cx);
+            chart.drawing_tool() == Some(ChartDrawingKind::Text) || chart.is_editing_text()
+        }) {
             return false;
         }
         let Some(typed) = chrome_typeahead_char(event) else {
@@ -2141,6 +2137,7 @@ impl WorkspaceSurface {
         self.persistence
             .adopt_chart_user_state(chart.read(cx).user_state_revision());
         self.observed_chart = ObservedChart {
+            drawing_tool: chart.read(cx).drawing_tool(),
             clock_revision: chart.read(cx).clock_revision(),
             selected_drawing: chart.read(cx).selected_drawing_id(),
         };
