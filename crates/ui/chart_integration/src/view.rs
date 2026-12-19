@@ -1925,11 +1925,21 @@ impl AerisChartView {
         now_seconds
     }
 
-    fn apply_selected_price_format(&mut self) {
-        let precision = self
-            .price_precision_override
+    fn effective_price_precision(&self) -> u8 {
+        // A retained preference may come from a different instrument.
+        let minimum = if self.instrument_price_increment.is_some_and(|tick| tick > 0) {
+            self.instrument_price_precision
+        } else {
+            0
+        };
+        self.price_precision_override
             .unwrap_or(self.instrument_price_precision)
-            .min(18);
+            .max(minimum)
+            .min(18)
+    }
+
+    fn apply_selected_price_format(&mut self) {
+        let precision = self.effective_price_precision();
         let min_move = price_format_min_move(precision);
         let Some((pane, target)) = self.engine.series_price_scale(0) else {
             return;

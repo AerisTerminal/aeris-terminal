@@ -547,11 +547,7 @@ impl AerisChartView {
         index: usize,
     ) -> Option<ChartDrawingAnchorText> {
         let (price, time) = self.engine.drawing_anchor(id, index)?;
-        let precision = usize::from(
-            self.price_precision_override
-                .unwrap_or(self.instrument_price_precision)
-                .min(18),
-        );
+        let precision = usize::from(self.effective_price_precision());
         let zone = ChartTimeZone::parse(self.engine.time_zone_id()).unwrap_or_default();
         Some(ChartDrawingAnchorText {
             price: format!("{price:.precision$}"),
@@ -571,6 +567,12 @@ impl AerisChartView {
         price: &str,
         time: Option<&str>,
     ) -> Result<(), ChartDrawingAnchorError> {
+        if self.drawing_anchor_text(id, index).is_some_and(|current| {
+            current.price.trim() == price.trim()
+                && current.time.as_deref().map(str::trim) == time.map(str::trim)
+        }) {
+            return Ok(());
+        }
         let price = price
             .trim()
             .parse::<f64>()

@@ -1105,24 +1105,14 @@ impl WorkspaceSurface {
             .time
             .as_ref()
             .map(|input| input.read(cx).value().to_string());
-        let unchanged = chart
-            .read(cx)
-            .drawing_anchor_text(drawing, index)
-            .is_some_and(|current| {
-                current.price.trim() == price.trim()
-                    && current.time.as_deref().map(str::trim) == time.as_deref().map(str::trim)
-            });
-        let result = if unchanged {
-            Ok(())
-        } else {
-            chart.update(cx, |chart, chart_cx| {
-                let result = chart.set_drawing_anchor_text(drawing, index, &price, time.as_deref());
-                if result.is_ok() {
-                    chart_cx.notify();
-                }
-                result
-            })
-        };
+        let result = chart.update(cx, |chart, chart_cx| {
+            let revision = chart.drawing_revision();
+            let result = chart.set_drawing_anchor_text(drawing, index, &price, time.as_deref());
+            if chart.drawing_revision() != revision {
+                chart_cx.notify();
+            }
+            result
+        });
         if let Some(anchor) = self
             .drawing_settings_dialog_mut()
             .and_then(|dialog| dialog.anchors.get_mut(slot))

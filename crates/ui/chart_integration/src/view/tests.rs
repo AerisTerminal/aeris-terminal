@@ -1490,6 +1490,39 @@ fn apply_right_axis_action(chart: &mut AerisChartView, action: PriceAxisMenuActi
 }
 
 #[test]
+fn quarter_tick_lines_keep_axis_and_coordinates_exact_on_untouched_ok() {
+    let mut chart = interactive_chart();
+    chart.instrument_price_increment = Some(25);
+    chart.instrument_price_scale = 2;
+    chart.divisors.price = 100.0;
+    chart.instrument_price_precision = 2;
+    apply_right_axis_action(&mut chart, PriceAxisMenuAction::SetPrecision(Some(0)));
+    for price in [7362.75, 7372.75] {
+        chart.set_drawing_tool(Some(DrawingKind::HorizontalLine));
+        click(&mut chart, 300.0, 180.0);
+        let id = chart.selected_drawing_id().expect("line");
+        let text = price.to_string();
+        chart
+            .set_drawing_anchor_text(id, 0, &text, None)
+            .expect("set level");
+        let before = chart.engine.drawing_anchor(id, 0).expect("stored");
+        assert_eq!(before.0, price);
+        let label = chart.engine.series_format_price(0, price).expect("axis");
+        assert_eq!(label.replace(',', ""), text);
+        let revision = chart.drawing_revision();
+        assert!(chart.begin_drawing_settings_edit(id));
+        let reopened = chart.drawing_anchor_text(id, 0).expect("coordinates");
+        assert_eq!(reopened.price, text);
+        chart
+            .set_drawing_anchor_text(id, 0, &reopened.price, None)
+            .expect("OK");
+        assert!(chart.commit_drawing_settings_edit());
+        assert_eq!(chart.engine.drawing_anchor(id, 0), Some(before));
+        assert_eq!(chart.drawing_revision(), revision);
+    }
+}
+
+#[test]
 fn selected_price_precision_survives_snapshot_install_and_restores_a_replacement_chart() {
     let replay = embedded_replay(16);
     let mut chart = AerisChartView::empty();
