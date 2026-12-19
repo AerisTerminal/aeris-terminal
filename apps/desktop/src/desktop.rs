@@ -263,9 +263,8 @@ use native_ui::{
     switch::{Switch, SwitchRow},
     tab::{Tab, TabList},
     theme::{
-        PanelEdges, base_theme, field_border, field_surface, full_panel_border, gpui_color,
-        panel_border, panel_corners, platform_border_width, popover_surface,
-        primary_overlay_surface,
+        PanelEdges, base_theme, field_border, field_surface, gpui_color, panel_border,
+        platform_border_width, popover_surface, primary_overlay_surface,
     },
     tooltip::{TooltipSpec, with_tooltip},
 };
@@ -555,9 +554,6 @@ const SIDE_PANEL_INITIAL_WIDTH: f32 = 400.0;
 const SIDE_PANEL_MINIMUM_WIDTH: f32 = 360.0;
 const SIDE_PANEL_MAXIMUM_WIDTH: f32 = 480.0;
 const SIDE_PANEL_RESIZE_HANDLE_WIDTH: f32 = 8.0;
-/// Space between adjacent workspace panels: the title bar, chart header, chart panes, docked
-/// side panels, panel rail, drawing toolbar and bottom panel. `page-background` shows through it.
-const PANEL_GAP: f32 = 4.0;
 /// Chart area always left above a bottom-docked panel while resizing.
 const BOTTOM_PANEL_MINIMUM_CHART_HEIGHT: f32 = 160.0;
 const MAXIMUM_STATUS_CHARACTERS: usize = 160;

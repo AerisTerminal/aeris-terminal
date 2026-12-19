@@ -50,7 +50,7 @@ pub(crate) fn selection_color(theme: &AerisTheme) -> Hsla {
     selection
 }
 
-/// Sides of a docked panel. The sides facing gaps determine which corners are rounded.
+/// Shared dividers painted inside a docked panel.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PanelEdges(u8);
 
@@ -59,13 +59,9 @@ impl PanelEdges {
     pub(crate) const RIGHT: Self = Self(1 << 1);
     pub(crate) const BOTTOM: Self = Self(1 << 2);
     pub(crate) const LEFT: Self = Self(1 << 3);
-    /// All four sides.
-    pub(crate) const INNER: Self =
-        Self(Self::TOP.0 | Self::RIGHT.0 | Self::BOTTOM.0 | Self::LEFT.0);
 
-    /// These edges with `side` facing a gap or not.
-    pub(crate) const fn with(self, side: Self, gap: bool) -> Self {
-        if gap {
+    pub(crate) const fn with(self, side: Self, enabled: bool) -> Self {
+        if enabled {
             Self(self.0 | side.0)
         } else {
             Self(self.0 & !side.0)
@@ -75,64 +71,12 @@ impl PanelEdges {
     pub(crate) const fn has(self, side: Self) -> bool {
         self.0 & side.0 == side.0
     }
-
-    /// Top-left, top-right, bottom-right and bottom-left: a corner is rounded only between
-    /// two gap sides.
-    const fn rounded_corners(self) -> [bool; 4] {
-        [
-            self.has(Self(Self::TOP.0 | Self::LEFT.0)),
-            self.has(Self(Self::TOP.0 | Self::RIGHT.0)),
-            self.has(Self(Self::BOTTOM.0 | Self::RIGHT.0)),
-            self.has(Self(Self::BOTTOM.0 | Self::LEFT.0)),
-        ]
-    }
-}
-
-/// Rounds the corners of a docked workspace panel that face gaps to `--radius-small`; add it
-/// as the panel's last painted child. GPUI clips children to rectangles only, so a chart
-/// canvas or a filled row would still paint square corners. This ring paints
-/// `page-background` over each rounded corner outside the radius: the shader draws a
-/// border's inner corner with the outer radius minus the border width, so a ring one radius
-/// wide sits exactly on the panel's rounded edge, and at a square corner (outer radius 0) it
-/// stays outside the panel. It reaches one radius past the panel, never beyond the gap.
-pub(crate) fn panel_corners(theme: &AerisTheme, edges: PanelEdges) -> Option<Div> {
-    let radius = f32::from(RadiusToken::Sm.logical_pixels());
-    let [top_left, top_right, bottom_right, bottom_left] = edges
-        .rounded_corners()
-        .map(|rounded| px(if rounded { radius * 2.0 } else { 0.0 }));
-    edges.rounded_corners().contains(&true).then(|| {
-        div()
-            .absolute()
-            .top(px(-radius))
-            .left(px(-radius))
-            .right(px(-radius))
-            .bottom(px(-radius))
-            .rounded_tl(top_left)
-            .rounded_tr(top_right)
-            .rounded_br(bottom_right)
-            .rounded_bl(bottom_left)
-            .border(px(radius))
-            .border_color(gpui_color(theme.colors.page_background))
-    })
 }
 
 /// Paint only the requested sides inside the panel without changing layout.
 pub(crate) fn panel_border(theme: &AerisTheme, sides: PanelEdges) -> Div {
-    panel_outline(theme, sides, sides)
-}
-
-/// Outline every side, rounding only the corners between panel gaps.
-pub(crate) fn full_panel_border(theme: &AerisTheme, edges: PanelEdges) -> Div {
-    panel_outline(theme, PanelEdges::INNER, edges)
-}
-
-fn panel_outline(theme: &AerisTheme, sides: PanelEdges, gaps: PanelEdges) -> Div {
     let width = platform_border_width(theme);
     let edge = |side| if sides.has(side) { width } else { px(0.0) };
-    let radius = f32::from(RadiusToken::Sm.logical_pixels());
-    let [top_left, top_right, bottom_right, bottom_left] = gaps
-        .rounded_corners()
-        .map(|rounded| px(if rounded { radius } else { 0.0 }));
     div()
         .absolute()
         .inset_0()
@@ -141,10 +85,6 @@ fn panel_outline(theme: &AerisTheme, sides: PanelEdges, gaps: PanelEdges) -> Div
         .border_b(edge(PanelEdges::BOTTOM))
         .border_l(edge(PanelEdges::LEFT))
         .border_color(gpui_color(theme.colors.border_primary))
-        .rounded_tl(top_left)
-        .rounded_tr(top_right)
-        .rounded_br(bottom_right)
-        .rounded_bl(bottom_left)
 }
 
 pub(crate) fn gpui_color(color: ThemeColor) -> Hsla {
@@ -293,15 +233,7 @@ mod tests {
                     PanelEdges::LEFT.with(PanelEdges::TOP, true),
                     [width, zero, zero, width],
                 ),
-                (
-                    PanelEdges::INNER.with(PanelEdges::LEFT, false),
-                    [width, width, width, zero],
-                ),
-                (
-                    PanelEdges::INNER.with(PanelEdges::RIGHT, false),
-                    [width, zero, width, width],
-                ),
-                (PanelEdges::INNER, [width; 4]),
+                (PanelEdges::default(), [zero; 4]),
             ] {
                 let mut border = panel_border(&theme, edges);
                 let style = border.style();
@@ -317,24 +249,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn only_panel_corners_between_two_gaps_are_rounded() {
-        assert_eq!(PanelEdges::INNER.rounded_corners(), [true; 4]);
-        assert_eq!(PanelEdges::default().rounded_corners(), [false; 4]);
-        // A panel against the window's left edge, like the drawing toolbar.
-        let left_edge = PanelEdges::INNER.with(PanelEdges::LEFT, false);
-        assert_eq!(left_edge.rounded_corners(), [false, true, true, false]);
-        assert!(!left_edge.has(PanelEdges::LEFT) && left_edge.has(PanelEdges::RIGHT));
-    }
-
-    #[test]
-    fn panel_corner_ring_stays_inside_the_gap_between_panels() {
-        assert!(
-            f32::from(aeris_design_system::RadiusToken::Sm.logical_pixels())
-                <= super::super::super::PANEL_GAP
-        );
     }
 
     #[test]

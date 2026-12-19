@@ -843,7 +843,6 @@ pub(super) fn panel_sidebar(
                 terminal.toggle_study_editor_panel(window, terminal_cx);
             });
         });
-    let edges = PanelEdges::INNER.with(PanelEdges::RIGHT, false);
     div()
         .flex_none()
         .h_full()
@@ -866,8 +865,7 @@ pub(super) fn panel_sidebar(
             state.unread_notifications,
             theme,
         ))
-        .child(panel_border(theme, edges))
-        .children(panel_corners(theme, edges))
+        .child(panel_border(theme, PanelEdges::LEFT))
 }
 
 /// Opens the notifications popover; a dot marks announcements not yet seen.
