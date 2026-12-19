@@ -338,7 +338,21 @@ pub(super) fn side_panel_header(
         .bg(gpui_color(colors.surface_primary))
         .text_xs()
         .text_color(gpui_color(colors.text_secondary))
-        .child(div().flex_1().min_w_0().child(panel.title().to_uppercase()))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(panel.title().to_uppercase())
+                .when(panel == SidePanel::OrderBook, |title| {
+                    title
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(BookFeedPill(app.clone()))
+                }),
+        )
         .children(actions)
         .child(chrome_tooltip(
             close_id,
@@ -350,6 +364,36 @@ pub(super) fn side_panel_header(
             }),
             theme,
         ))
+}
+
+#[derive(IntoElement)]
+struct BookFeedPill(Entity<WorkspaceSurface>);
+
+impl gpui::RenderOnce for BookFeedPill {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        use aeris_terminal_ui::OrderBookFeedStatus;
+        let pane = self.0.read(cx);
+        let c = pane.theme.colors;
+        let (label, dot, fill, text) = match pane.order_book.read(cx).feed_status() {
+            OrderBookFeedStatus::Live => ("LIVE", c.positive, c.positive_subtle, c.text_positive),
+            OrderBookFeedStatus::Replay => ("REPLAY", c.warning, c.warning_subtle, c.text_warning),
+            OrderBookFeedStatus::Stale => ("STALE", c.negative, c.negative_subtle, c.text_negative),
+            OrderBookFeedStatus::Loading => (
+                "LOADING",
+                c.text_tertiary,
+                c.surface_secondary,
+                c.text_secondary,
+            ),
+            OrderBookFeedStatus::Offline => (
+                "OFFLINE",
+                c.text_tertiary,
+                c.surface_secondary,
+                c.text_secondary,
+            ),
+        };
+        terminal_chrome::status_pill(label.into(), dot, fill, text)
+            .debug_selector(move || label.into())
+    }
 }
 
 /// Round icon button for a panel header action, highlighted while its feature is open.

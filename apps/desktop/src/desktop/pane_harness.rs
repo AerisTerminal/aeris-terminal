@@ -66,6 +66,31 @@ impl Render for PaneWindow {
                     .children(pane.chart.clone()),
             )
             .children(replay_panel)
+            .children(
+                pane.chrome
+                    .side_panels()
+                    .contains(SidePanel::OrderBook)
+                    .then(|| {
+                        let book = pane.order_book.read(cx);
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .w(px(360.))
+                            .h_full()
+                            .child(order_book_panel::order_book_side_panel(
+                                &OrderBookPanelState {
+                                    app: &self.pane,
+                                    order_book: &pane.order_book,
+                                    column_menu_open: false,
+                                    columns: book.columns(),
+                                    highlights: book.highlights(),
+                                    refresh_cadence: book.refresh_cadence(),
+                                    theme: &theme,
+                                },
+                            ))
+                    }),
+            )
             .child(div().absolute().top_0().left_0().child(replay_toggle))
             .children(toaster::toast_stack(&toaster::ToastLayer {
                 host: &cx.entity(),
@@ -2198,6 +2223,42 @@ fn order_book_frame(
             },
         ),
     ))
+}
+
+#[gpui::test]
+fn pane_harness_live_pill_fits_in_the_order_book_title_bar(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(12, cx);
+    let product = cx.read(|cx| {
+        harness
+            .pane
+            .read(cx)
+            .product
+            .clone()
+            .expect("fixture product")
+    });
+    harness
+        .publications
+        .send(order_book_frame(
+            &product,
+            &FixtureMarketEvents::default(),
+            1,
+            1,
+        ))
+        .expect("depth");
+    harness.pane.update(cx, |pane, cx| {
+        pane.chrome
+            .set_side_panel_visible(SidePanel::OrderBook, true);
+        pane.poll_market_worker(cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let badge = cx.debug_bounds("LIVE").expect("live book badge");
+    assert!(
+        badge.bottom() <= px(side_panel_dock::SIDE_PANEL_HEADER_HEIGHT),
+        "{badge:?}"
+    );
 }
 
 #[gpui::test]

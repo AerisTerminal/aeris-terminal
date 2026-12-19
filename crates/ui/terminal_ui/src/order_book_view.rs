@@ -220,6 +220,15 @@ pub struct ReadOnlyOrderBookView {
 impl EventEmitter<OrderBookLevelClick> for ReadOnlyOrderBookView {}
 impl EventEmitter<OrderBookLevelDrop> for ReadOnlyOrderBookView {}
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OrderBookFeedStatus {
+    Loading,
+    Live,
+    Replay,
+    Stale,
+    Offline,
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum ChartReplay {
     Off,
@@ -289,52 +298,35 @@ impl ReadOnlyOrderBookView {
             .is_some_and(|frame| (self.recording_provider)(&frame.provider_id))
     }
 
-    fn feed_header(&self) -> Div {
-        let colors = self.theme.colors;
-        let (label, color) = match (self.connection_state, self.frame()) {
+    #[must_use]
+    pub fn feed_status(&self) -> OrderBookFeedStatus {
+        match (self.connection_state, self.frame()) {
             _ if self.unavailable || self.connection_state == OrderBookConnectionState::Offline => {
-                ("OFFLINE", colors.text_secondary)
+                OrderBookFeedStatus::Offline
             }
-            (_, None) => ("LOADING", colors.text_secondary),
-            (OrderBookConnectionState::Recovering, _) => ("STALE", colors.text_negative),
-            (_, Some(frame)) if frame.state != OrderBookState::Ready => {
-                ("STALE", colors.text_negative)
-            }
-            _ if self.recorded_frame() => ("REPLAY", colors.text_primary),
-            _ => ("LIVE", colors.text_positive),
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_2()
-            .py_1()
-            .bg(gpui_color(colors.surface_secondary))
-            .text_size(px(HEADER_TEXT_SIZE))
-            .child(
-                div()
-                    .debug_selector(move || label.into())
-                    .px_1()
-                    .rounded_sm()
-                    .bg(gpui_color(colors.surface_primary))
-                    .text_color(gpui_color(color))
-                    .child(label),
-            )
-            .children(
-                (self.chart_replay == ChartReplay::Bars && !self.recorded_frame()).then(|| {
-                    div()
-                        .debug_selector(|| "book_bar_replay_notice".into())
-                        .flex_1()
-                        .min_w_0()
-                        .text_color(gpui_color(colors.text_primary))
-                        .child(if label == "LIVE" {
-                            "Live book · Bar Replay · Ladder entry disabled"
-                        } else {
-                            "Bar Replay · Ladder entry disabled"
-                        })
-                }),
-            )
+            (_, None) => OrderBookFeedStatus::Loading,
+            (OrderBookConnectionState::Recovering, _) => OrderBookFeedStatus::Stale,
+            (_, Some(frame)) if frame.state != OrderBookState::Ready => OrderBookFeedStatus::Stale,
+            _ if self.recorded_frame() => OrderBookFeedStatus::Replay,
+            _ => OrderBookFeedStatus::Live,
+        }
+    }
+
+    fn replay_notice(&self) -> Option<Div> {
+        (self.chart_replay == ChartReplay::Bars && !self.recorded_frame()).then(|| {
+            div()
+                .debug_selector(|| "book_bar_replay_notice".into())
+                .flex_none()
+                .px_2()
+                .py_1()
+                .bg(gpui_color(self.theme.colors.surface_secondary))
+                .text_size(px(HEADER_TEXT_SIZE))
+                .child(if self.feed_status() == OrderBookFeedStatus::Live {
+                    "Live book · Bar Replay · Ladder entry disabled"
+                } else {
+                    "Bar Replay · Ladder entry disabled"
+                })
+        })
     }
 
     #[must_use]
@@ -883,7 +875,7 @@ impl Render for ReadOnlyOrderBookView {
                     .min_h_0()
                     .relative()
                     .overflow_hidden()
-                    .child(self.feed_header())
+                    .children(self.replay_notice())
                     .child(render_header(
                         columns,
                         frame.as_deref(),
@@ -2588,24 +2580,27 @@ mod tests {
         });
         cx.run_until_parked();
         let click = |cx: &mut gpui::VisualTestContext| {
-            let center = cx.update(|window, _| window.viewport_size().center());
-            cx.simulate_click(center, gpui::Modifiers::none());
+            let ladder = cx.read(|cx| book.read(cx).ladder_scroll.0.borrow().base_handle.bounds());
+            let row = gpui::point(ladder.center().x, ladder.top() + px(ROW_HEIGHT / 2.0));
+            cx.simulate_click(row, gpui::Modifiers::none());
             cx.run_until_parked();
         };
-        assert!(cx.debug_bounds("LIVE").is_some());
+        let status = |cx: &mut gpui::VisualTestContext| cx.read(|cx| book.read(cx).feed_status());
+        assert_eq!(status(cx), OrderBookFeedStatus::Live);
         assert!(cx.debug_bounds("book_bar_replay_notice").is_none());
         click(cx);
         assert_eq!(clicks.get(), 1);
         book.update(cx, |book, cx| book.set_chart_replay(true, false, cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("LIVE").is_some());
+        assert_eq!(status(cx), OrderBookFeedStatus::Live);
         assert!(cx.debug_bounds("book_bar_replay_notice").is_some());
         click(cx);
         assert_eq!(clicks.get(), 1);
         book.update(cx, |book, cx| book.set_chart_replay(false, true, cx));
         cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("LIVE").is_some(),
+        assert_eq!(
+            status(cx),
+            OrderBookFeedStatus::Live,
             "still showing the previous provider"
         );
         assert!(cx.debug_bounds("book_bar_replay_notice").is_none());
@@ -2615,19 +2610,17 @@ mod tests {
             book.install_frame(Arc::new(recorded.clone()), cx);
         });
         cx.run_until_parked();
-        assert!(cx.debug_bounds("REPLAY").is_some());
+        assert_eq!(status(cx), OrderBookFeedStatus::Replay);
         assert!(cx.debug_bounds("book_bar_replay_notice").is_none());
         click(cx);
         assert_eq!(clicks.get(), 1);
         recorded.state = OrderBookState::Stale;
         book.update(cx, |book, cx| book.install_frame(Arc::new(recorded), cx));
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("STALE").is_some());
+        assert_eq!(status(cx), OrderBookFeedStatus::Stale);
         book.update(cx, |book, cx| {
             book.set_connection_state(OrderBookConnectionState::Offline, cx);
         });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("OFFLINE").is_some());
+        assert_eq!(status(cx), OrderBookFeedStatus::Offline);
     }
 
     #[test]

@@ -1004,33 +1004,41 @@ pub(super) fn connection_status_indicator(
     let tooltip = connection_tooltip(presentation, theme);
     with_tooltip(
         ("connection_status", usize::MAX),
-        div()
-            .id("connection_status_dot")
-            .h(px(20.0))
-            .px(px(7.0))
-            .flex_none()
-            .rounded_full()
-            .bg(gpui_color(pill_bg))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .child(
-                div()
-                    .size(px(6.0))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(gpui_color(dot_color)),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
-                    .font_weight(gpui::FontWeight::MEDIUM)
-                    .text_color(gpui_color(pill_text))
-                    .child(pill_label),
-            ),
+        status_pill(pill_label, dot_color, pill_bg, pill_text).id("connection_status_dot"),
         &tooltip,
     )
+}
+
+pub(super) fn status_pill(
+    pill_label: SharedString,
+    dot_color: ThemeColor,
+    pill_bg: ThemeColor,
+    pill_text: ThemeColor,
+) -> Div {
+    div()
+        .h(px(20.0))
+        .px(px(7.0))
+        .flex_none()
+        .rounded_full()
+        .bg(gpui_color(pill_bg))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .child(
+            div()
+                .size(px(6.0))
+                .flex_none()
+                .rounded_full()
+                .bg(gpui_color(dot_color)),
+        )
+        .child(
+            div()
+                .text_size(px(11.0))
+                .line_height(px(14.0))
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .text_color(gpui_color(pill_text))
+                .child(pill_label),
+        )
 }
 fn connection_headline(presentation: &ConnectionPresentation, theme: &AerisTheme) -> Div {
     let headline = SharedString::from(presentation.headline);
