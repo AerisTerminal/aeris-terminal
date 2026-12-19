@@ -553,15 +553,13 @@ impl TerminalApp {
             .font_weight(platform_font_weight(TypographyRole::Normal))
     }
 
-    /// The terminal page under the title bar row: the header, the market area and the bottom
-    /// panel on `page-background`, which shows through the `PANEL_GAP` between them.
+    /// The header, market area and bottom panel meet at their shared dividers.
     fn terminal_page_body(&self) -> Div {
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(PANEL_GAP))
             .bg(gpui_color(self.theme.colors.page_background))
     }
 
@@ -668,7 +666,7 @@ impl TerminalApp {
         let chart_top = if self.window.chart_fullscreen() {
             title_bar_row_height
         } else {
-            title_bar_row_height + chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP
+            title_bar_row_height + chart_chrome::CHART_CHROME_HEIGHT
         };
         let drawing_tools = self.chart_drawing_tools(
             terminal,
@@ -794,7 +792,6 @@ impl TerminalApp {
         let owner = terminal.clone();
         row = if editor.dock == StudyEditorDock::Bottom {
             row.flex_col()
-                .gap(px(PANEL_GAP))
                 .on_drag_move::<StudyEditorHeightDrag>(move |event, _, cx| {
                     let available =
                         f32::from(event.bounds.size.height) - BOTTOM_PANEL_MINIMUM_CHART_HEIGHT;
@@ -804,10 +801,7 @@ impl TerminalApp {
                     });
                 })
         } else {
-            row.when(editor.dock == StudyEditorDock::Right, |row| {
-                row.gap(px(PANEL_GAP))
-            })
-            .on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
+            row.on_drag_move::<StudyEditorWidthDrag>(move |event, _, cx| {
                 let width = f32::from(event.bounds.right() - event.event.position.x);
                 owner.update(cx, |app, cx| {
                     app.set_study_editor_width(width, f32::from(event.bounds.size.width), cx);
@@ -840,14 +834,7 @@ impl TerminalApp {
         // in the docked workspace.
         let workspace = self.tabs.active();
         let toaster = self.notices.toaster();
-        let charts = workspace_pane_grid(
-            terminal,
-            workspace,
-            PanelEdges::default(),
-            toaster,
-            &self.theme,
-            cx,
-        );
+        let charts = workspace_pane_grid(terminal, workspace, toaster, &self.theme, cx);
         div()
             .flex_1()
             .min_h_0()

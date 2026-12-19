@@ -1640,7 +1640,10 @@ mod timeframe_input {
         let narrow = cx.debug_bounds("study_editor_panel").expect("resized");
         assert_eq!(narrow.size.width, px(380.0));
         editor_control_click(cx, "study_editor_dock_toggle");
-        assert!(cx.debug_bounds(body).expect("docked workspace").right() < narrow.left());
+        assert_eq!(
+            cx.debug_bounds(body).expect("docked workspace").right(),
+            narrow.left()
+        );
         editor_control_click(cx, "study_editor_expand_toggle");
         assert_eq!(cx.debug_bounds("study_editor_panel"), Some(original));
         editor_control_click(cx, "study_editor_expand_toggle");

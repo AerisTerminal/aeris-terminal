@@ -3,11 +3,10 @@ use super::*;
 use aeris_desktop::command_registry::{self, WorkspaceShortcut};
 use aeris_localization::{panels, tr};
 
-/// The workspace's chart panes; `edges` names the grid's sides that face a gap.
+/// Chart panes share dividers at internal splits only.
 pub(super) fn workspace_pane_grid(
     terminal: &Entity<TerminalApp>,
     workspace: &WorkspaceTab,
-    edges: PanelEdges,
     toaster: &Toaster,
     theme: &AerisTheme,
     cx: &App,
@@ -20,9 +19,10 @@ pub(super) fn workspace_pane_grid(
         cx,
     };
     if let Some(pane_id) = workspace.maximized_pane {
-        return grid.pane(pane_id, edges);
+        return grid.pane(pane_id, PanelEdges::default());
     }
-    grid.layout(&workspace.layout.layout(), edges).element
+    grid.layout(&workspace.layout.layout(), PanelEdges::default())
+        .element
 }
 
 struct PaneGrid<'a> {
@@ -139,9 +139,12 @@ impl PaneGrid<'_> {
                 a,
                 b,
             } => {
-                let (first_edges, second_edges) = split_edges(*direction, edges);
-                let first = self.layout(a, first_edges);
-                let second = self.layout(b, second_edges);
+                let divider = match direction {
+                    ChartSplitDirection::Horizontal => PanelEdges::LEFT,
+                    ChartSplitDirection::Vertical => PanelEdges::TOP,
+                };
+                let first = self.layout(a, edges);
+                let second = self.layout(b, edges.with(divider, true));
                 let drag = WorkspaceSplitDrag {
                     workspace_id: self.workspace.id,
                     left_pane_id: first.last,
@@ -228,38 +231,12 @@ fn split_group(
             });
         })
         .child(first)
-        .child(split_gap(direction))
         .child(second)
         .child(handle)
         .into_any_element()
 }
 
-/// The edges of a split's two sides: each faces a gap toward the other.
-const fn split_edges(
-    direction: ChartSplitDirection,
-    edges: PanelEdges,
-) -> (PanelEdges, PanelEdges) {
-    match direction {
-        ChartSplitDirection::Horizontal => (
-            edges.with(PanelEdges::RIGHT, true),
-            edges.with(PanelEdges::LEFT, true),
-        ),
-        ChartSplitDirection::Vertical => (
-            edges.with(PanelEdges::BOTTOM, true),
-            edges.with(PanelEdges::TOP, true),
-        ),
-    }
-}
-
-/// The space between a split's two sides; the backdrop behind the panes shows through it.
-fn split_gap(direction: ChartSplitDirection) -> Div {
-    match direction {
-        ChartSplitDirection::Horizontal => div().flex_none().w(px(PANEL_GAP)).h_full(),
-        ChartSplitDirection::Vertical => div().flex_none().h(px(PANEL_GAP)).w_full(),
-    }
-}
-
-/// Thickness of a pane split's drag target, centered on the gap between its panes.
+/// Thickness of the drag target centered on the divider.
 const WORKSPACE_SPLIT_HANDLE_SIZE: f32 = 8.0;
 
 pub(super) fn workspace_split_handle(
@@ -268,7 +245,7 @@ pub(super) fn workspace_split_handle(
     ratio: f32,
     drag: WorkspaceSplitDrag,
 ) -> impl IntoElement {
-    let offset = px((PANEL_GAP - WORKSPACE_SPLIT_HANDLE_SIZE) / 2.0);
+    let offset = px(-WORKSPACE_SPLIT_HANDLE_SIZE / 2.0);
     div()
         .id(id)
         .absolute()
@@ -368,20 +345,9 @@ impl PaneGrid<'_> {
         let quantity_menu =
             super::order_quantity::order_quantity_menu_layer(&pane.surface, surface, theme);
         let workspace_id = workspace.id;
-        // With several panes on screen, the one the user is working in carries the focus edge.
-        let focused = workspace.maximized_pane.is_none()
-            && workspace.panes.len() > 1
-            && workspace
-                .panes
-                .get(workspace.active_pane)
-                .is_some_and(|active| active.id == pane_id);
-        let border = full_panel_border(theme, edges).when(focused, |border| {
-            border.border_color(gpui_color(theme.colors.primary))
-        });
         pane_frame(terminal, workspace_id, pane_id, theme)
             .child(content)
-            .child(border)
-            .children(panel_corners(theme, edges))
+            .child(panel_border(theme, edges))
             .children(quantity_menu)
             .children(indicator_settings_dialog)
             .into_any_element()
@@ -477,8 +443,6 @@ pub(super) fn workspace_market_area(
     mut area: WorkspaceMarketArea<'_>,
     cx: &mut Context<TerminalApp>,
 ) -> impl IntoElement + use<> {
-    let center_edges =
-        PanelEdges::INNER.with(PanelEdges::LEFT, area.expanded_drawing_toolbar.is_some());
     let WorkspaceMarketArea {
         terminal,
         active_surface,
@@ -503,10 +467,9 @@ pub(super) fn workspace_market_area(
         .relative()
         .flex()
         .size_full()
-        .gap(px(PANEL_GAP))
         .overflow_hidden()
         .track_focus(&surface.chrome_focus)
-        .child(area.center(center_edges, cx))
+        .child(area.center(expanded_drawing_toolbar.is_some(), cx))
         .children(area.side_panel(cx))
         .child(panel_sidebar)
         .when_some(expanded_drawing_toolbar, |market, sidebar| {
@@ -522,17 +485,10 @@ pub(super) fn workspace_market_area(
 }
 
 impl WorkspaceMarketArea<'_> {
-    fn center(&self, edges: PanelEdges, cx: &App) -> Div {
-        let grid = workspace_pane_grid(
-            self.terminal,
-            self.workspace,
-            edges,
-            self.toaster,
-            self.theme,
-            cx,
-        );
+    fn center(&self, toolbar_visible: bool, cx: &App) -> Div {
+        let grid = workspace_pane_grid(self.terminal, self.workspace, self.toaster, self.theme, cx);
         let replay = docked_replay_panel(self.active_surface, self.theme, cx);
-        workspace_center_column(grid, replay, edges, self.theme)
+        workspace_center_column(grid, replay, toolbar_visible, self.theme)
     }
 
     fn side_panel(self, cx: &App) -> Option<impl IntoElement + use<>> {
@@ -636,13 +592,11 @@ pub(super) fn workspace_cloud_toolchain_dialog(
     })
 }
 
-/// Chart grid plus the panels docked below it (bar replay, study editor). Its left
-/// side faces a gap only beside the drawing toolbar, which it is then inset past; without
-/// the toolbar it meets the window's left edge.
+/// The chart grid and any docked replay controls share the toolbar inset.
 fn workspace_center_column(
     grid: impl IntoElement,
     replay: Option<AnyElement>,
-    edges: PanelEdges,
+    toolbar_visible: bool,
     theme: &AerisTheme,
 ) -> Div {
     let grid = div().flex_1().min_w_0().min_h_0().child(grid);
@@ -653,8 +607,7 @@ fn workspace_center_column(
             .flex()
             .flex_col()
             .child(panel)
-            .child(full_panel_border(theme, edges))
-            .children(panel_corners(theme, edges))
+            .child(panel_border(theme, PanelEdges::TOP))
     });
     // The drawing toolbar overlays the chart grid and replay controls.
     div()
@@ -663,10 +616,9 @@ fn workspace_center_column(
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(PANEL_GAP))
         .overflow_hidden()
-        .when(edges.has(PanelEdges::LEFT), |center| {
-            center.ml(px(chart_chrome::CHART_CHROME_HEIGHT + PANEL_GAP))
+        .when(toolbar_visible, |center| {
+            center.ml(px(chart_chrome::CHART_CHROME_HEIGHT))
         })
         .child(grid)
         .children(below)

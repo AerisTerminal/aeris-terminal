@@ -42,7 +42,7 @@ impl StudyEditorDock {
     pub(super) fn panel_width(self, requested: f32, available: f32) -> f32 {
         let limit = match self {
             Self::Floating => available,
-            Self::Right => (available - 320.0 - PANEL_GAP).max(380.0).min(available),
+            Self::Right => (available - 320.0).max(380.0).min(available),
             Self::Bottom => return available,
         };
         requested.max(380.0).min(limit)
@@ -3697,8 +3697,19 @@ fn editor_panel_frame(
                     )
                     .blur_radius(px(14.0)),
                 ]),
-            StudyEditorDock::Right => panel.w(px(width)).h_full().pl(px(16.0)),
-            StudyEditorDock::Bottom => panel.w_full().h(px(editor.height)).max_h_full().pt(px(6.0)),
+            StudyEditorDock::Right => panel
+                .border_l(platform_border_width(theme))
+                .border_color(gpui_color(colors.border_primary))
+                .w(px(width))
+                .h_full()
+                .pl(px(16.0)),
+            StudyEditorDock::Bottom => panel
+                .border_t(platform_border_width(theme))
+                .border_color(gpui_color(colors.border_primary))
+                .w_full()
+                .h(px(editor.height))
+                .max_h_full()
+                .pt(px(6.0)),
         }
     }
 }

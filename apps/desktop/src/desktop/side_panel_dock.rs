@@ -57,10 +57,6 @@ struct DockGeometry {
     fixed_width: f32,
     /// Fixed panels docked left of the split between two flexible panels.
     fixed_before_split: f32,
-    /// Gaps between adjacent docked panels; the split divider is one of them.
-    gaps: f32,
-    /// Gaps docked left of the split divider.
-    gaps_before_split: f32,
 }
 
 impl DockGeometry {
@@ -68,22 +64,11 @@ impl DockGeometry {
         let mut flexible_count = 0_u8;
         let mut fixed_width = 0.0;
         let mut fixed_before_split = 0.0;
-        let mut gaps = 0.0;
-        let mut gaps_before_split = 0.0;
-        for (index, panel) in SidePanel::ALL
+        for panel in SidePanel::ALL
             .into_iter()
             .filter(|panel| visible.contains(*panel))
-            .enumerate()
         {
-            let sizing = panel.sizing();
-            if index > 0 {
-                gaps += PANEL_GAP;
-                let divider = matches!(sizing, SidePanelSizing::Flexible) && flexible_count == 1;
-                if flexible_count < 2 && !divider {
-                    gaps_before_split += PANEL_GAP;
-                }
-            }
-            match sizing {
+            match panel.sizing() {
                 SidePanelSizing::Flexible => flexible_count += 1,
                 SidePanelSizing::Fixed(panel_width) => {
                     fixed_width += panel_width;
@@ -94,12 +79,10 @@ impl DockGeometry {
             }
         }
         Self {
-            total_width: width * f32::from(flexible_count) + fixed_width + gaps,
+            total_width: width * f32::from(flexible_count) + fixed_width,
             flexible_count,
             fixed_width,
             fixed_before_split,
-            gaps,
-            gaps_before_split,
         }
     }
 
@@ -111,18 +94,16 @@ impl DockGeometry {
     fn width_from_drag(&self, right: f32, pointer_x: f32) -> Option<f32> {
         (self.flexible_count > 0).then(|| {
             clamped_side_panel_width(
-                (right - pointer_x - self.gaps - self.fixed_width) / f32::from(self.flexible_count),
+                (right - pointer_x - self.fixed_width) / f32::from(self.flexible_count),
             )
         })
     }
 
     /// Share of the flexible width left of the split for a divider drag.
     fn split_ratio_from_drag(&self, left: f32, pointer_x: f32) -> Option<f32> {
-        let content_width = self.total_width - self.gaps - self.fixed_width;
-        (self.split() && content_width > 0.0).then(|| {
-            (pointer_x - left - self.fixed_before_split - self.gaps_before_split - PANEL_GAP / 2.0)
-                / content_width
-        })
+        let content_width = self.total_width - self.fixed_width;
+        (self.split() && content_width > 0.0)
+            .then(|| (pointer_x - left - self.fixed_before_split) / content_width)
     }
 }
 
@@ -144,8 +125,6 @@ struct DockSlot {
     panel: SidePanel,
     /// The resizable split divider precedes this panel.
     split_before: bool,
-    /// A panel gap separates this panel from the one before it.
-    leading_gap: bool,
     sizing: DockSlotSizing,
 }
 
@@ -162,8 +141,7 @@ fn dock_slots(visible: SidePanelVisibility, split_ratio: Option<f32>) -> Vec<Doc
     SidePanel::ALL
         .into_iter()
         .filter(|panel| visible.contains(*panel))
-        .enumerate()
-        .map(|(index, panel)| {
+        .map(|panel| {
             let (split_before, sizing) = match panel.sizing() {
                 SidePanelSizing::Flexible => {
                     let grow = match (split_ratio, flexible_seen) {
@@ -180,7 +158,6 @@ fn dock_slots(visible: SidePanelVisibility, split_ratio: Option<f32>) -> Vec<Doc
             DockSlot {
                 panel,
                 split_before,
-                leading_gap: index > 0 && !split_before,
                 sizing,
             }
         })
@@ -225,12 +202,7 @@ fn dock_region(slot: DockSlot, surface: gpui::Hsla) -> Div {
         DockSlotSizing::Grow(grow) => div().min_w_0().flex_basis(px(0.0)).flex_grow(grow),
         DockSlotSizing::Fixed(width) => div().w(px(width)).flex_none(),
     };
-    region
-        .relative()
-        .h_full()
-        .overflow_hidden()
-        .bg(surface)
-        .when(slot.leading_gap, |region| region.ml(px(PANEL_GAP)))
+    region.relative().h_full().overflow_hidden().bg(surface)
 }
 
 pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl IntoElement + use<> {
@@ -271,8 +243,7 @@ pub(super) fn workspace_side_panel(state: WorkspaceSidePanelState<'_>) -> impl I
         dock = dock.child(
             dock_region(slot, surface)
                 .child(contents.render(slot.panel))
-                .child(panel_border(theme, PanelEdges::INNER))
-                .children(panel_corners(theme, PanelEdges::INNER)),
+                .child(panel_border(theme, PanelEdges::LEFT)),
         );
     }
     dock.on_drag_move::<SidePanelSplitDrag>(move |event, _, cx| {
@@ -434,20 +405,20 @@ impl Render for SidePanelWidthDrag {
     }
 }
 
-/// The gap between the two flexible panels, which also drags their split.
+/// The hit target straddles the divider without taking space in the dock.
 fn side_panel_split_handle(workspace_id: u64) -> impl IntoElement {
     div()
         .id(("side_panel_split", workspace_id))
         .relative()
         .flex_none()
         .h_full()
-        .w(px(PANEL_GAP))
+        .w(px(0.0))
         .child(
             div()
                 .id(("side_panel_split_hit", workspace_id))
                 .absolute()
                 .top_0()
-                .left(px(-(SIDE_PANEL_SPLIT_HANDLE_WIDTH - PANEL_GAP) / 2.0))
+                .left(px(-SIDE_PANEL_SPLIT_HANDLE_WIDTH / 2.0))
                 .h_full()
                 .w(px(SIDE_PANEL_SPLIT_HANDLE_WIDTH))
                 .occlude()
@@ -494,7 +465,7 @@ mod tests {
             visible(&[SidePanel::OrderBook, SidePanel::Watchlist]),
             400.0,
         );
-        assert!((book_and_watchlist.total_width - (800.0 + PANEL_GAP)).abs() < f32::EPSILON);
+        assert!((book_and_watchlist.total_width - 800.0).abs() < f32::EPSILON);
 
         let tape_only = DockGeometry::new(visible(&[SidePanel::TimeSales]), 400.0);
         assert!((tape_only.total_width - TIME_SALES_PANEL_WIDTH).abs() < f32::EPSILON);
@@ -502,10 +473,8 @@ mod tests {
 
         let fixed = ORDER_ENTRY_PANEL_WIDTH + TIME_SALES_PANEL_WIDTH;
         let all = DockGeometry::new(visible(&SidePanel::ALL), 400.0);
-        // One gap between each pair of the four docked panels, the split divider included.
-        assert!((all.total_width - (800.0 + 3.0 * PANEL_GAP + fixed)).abs() < f32::EPSILON);
+        assert!((all.total_width - (800.0 + fixed)).abs() < f32::EPSILON);
         assert!((all.fixed_before_split - fixed).abs() < f32::EPSILON);
-        assert!((all.gaps_before_split - 2.0 * PANEL_GAP).abs() < f32::EPSILON);
     }
 
     #[test]
@@ -518,14 +487,7 @@ mod tests {
             .expect("flexible panels resize");
         assert!((width - 400.0).abs() < 0.01);
 
-        // The split handle sits after the book (400 px) and the fixed order entry and
-        // Time & Sales columns, each behind its own gap.
-        let handle_x = left
-            + 400.0
-            + ORDER_ENTRY_PANEL_WIDTH
-            + TIME_SALES_PANEL_WIDTH
-            + 2.0 * PANEL_GAP
-            + PANEL_GAP / 2.0;
+        let handle_x = left + 400.0 + ORDER_ENTRY_PANEL_WIDTH + TIME_SALES_PANEL_WIDTH;
         let ratio = all
             .split_ratio_from_drag(left, handle_x)
             .expect("two flexible panels split");
@@ -544,24 +506,24 @@ mod tests {
         let panels = slots.iter().map(|slot| slot.panel).collect::<Vec<_>>();
         assert_eq!(panels, SidePanel::ALL);
         assert_eq!(slots[0].sizing, DockSlotSizing::Grow(0.4));
-        assert!(!slots[0].leading_gap && !slots[0].split_before);
+        assert!(!slots[0].split_before);
         assert_eq!(
             slots[1].sizing,
             DockSlotSizing::Fixed(ORDER_ENTRY_PANEL_WIDTH)
         );
-        assert!(slots[1].leading_gap);
+        assert!(!slots[1].split_before);
         assert_eq!(
             slots[2].sizing,
             DockSlotSizing::Fixed(TIME_SALES_PANEL_WIDTH)
         );
-        assert!(slots[2].leading_gap);
+        assert!(!slots[2].split_before);
         assert_eq!(slots[3].sizing, DockSlotSizing::Grow(0.6));
-        assert!(slots[3].split_before && !slots[3].leading_gap);
+        assert!(slots[3].split_before);
 
         let tape_and_watchlist =
             dock_slots(visible(&[SidePanel::TimeSales, SidePanel::Watchlist]), None);
         assert_eq!(tape_and_watchlist[1].sizing, DockSlotSizing::Grow(1.0));
-        assert!(tape_and_watchlist[1].leading_gap && !tape_and_watchlist[1].split_before);
+        assert!(!tape_and_watchlist[1].split_before);
     }
 
     #[test]
