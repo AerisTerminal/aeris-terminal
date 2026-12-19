@@ -1497,6 +1497,14 @@ fn quarter_tick_lines_keep_axis_and_coordinates_exact_on_untouched_ok() {
     chart.divisors.price = 100.0;
     chart.instrument_price_precision = 2;
     apply_right_axis_action(&mut chart, PriceAxisMenuAction::SetPrecision(Some(0)));
+    assert_eq!(
+        chart
+            .engine
+            .series_format_price(0, 7362.75)
+            .expect("zero-decimal axis label")
+            .replace(',', ""),
+        "7362"
+    );
     for price in [7362.75, 7372.75] {
         chart.set_drawing_tool(Some(DrawingKind::HorizontalLine));
         click(&mut chart, 300.0, 180.0);
@@ -1507,8 +1515,6 @@ fn quarter_tick_lines_keep_axis_and_coordinates_exact_on_untouched_ok() {
             .expect("set level");
         let before = chart.engine.drawing_anchor(id, 0).expect("stored");
         assert_eq!(before.0, price);
-        let label = chart.engine.series_format_price(0, price).expect("axis");
-        assert_eq!(label.replace(',', ""), text);
         let revision = chart.drawing_revision();
         assert!(chart.begin_drawing_settings_edit(id));
         let reopened = chart.drawing_anchor_text(id, 0).expect("coordinates");
@@ -1519,6 +1525,10 @@ fn quarter_tick_lines_keep_axis_and_coordinates_exact_on_untouched_ok() {
         assert!(chart.commit_drawing_settings_edit());
         assert_eq!(chart.engine.drawing_anchor(id, 0), Some(before));
         assert_eq!(chart.drawing_revision(), revision);
+        apply_right_axis_action(&mut chart, PriceAxisMenuAction::SetPrecision(None));
+        let label = chart.engine.series_format_price(0, price).expect("axis");
+        assert_eq!(label.replace(',', ""), text);
+        apply_right_axis_action(&mut chart, PriceAxisMenuAction::SetPrecision(Some(0)));
     }
 }
 

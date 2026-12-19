@@ -547,7 +547,11 @@ impl AerisChartView {
         index: usize,
     ) -> Option<ChartDrawingAnchorText> {
         let (price, time) = self.engine.drawing_anchor(id, index)?;
-        let precision = usize::from(self.effective_price_precision());
+        // A coarse axis label must never round an editable drawing coordinate.
+        let precision = usize::from(
+            self.axis_price_precision()
+                .max(self.instrument_price_precision.min(18)),
+        );
         let zone = ChartTimeZone::parse(self.engine.time_zone_id()).unwrap_or_default();
         Some(ChartDrawingAnchorText {
             price: format!("{price:.precision$}"),
