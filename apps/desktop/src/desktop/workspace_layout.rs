@@ -618,7 +618,7 @@ fn workspace_center_column(
         .flex_col()
         .overflow_hidden()
         .when(toolbar_visible, |center| {
-            center.ml(px(chart_chrome::CHART_CHROME_HEIGHT))
+            center.ml(px(super::terminal_chrome::PANEL_SIDEBAR_WIDTH))
         })
         .child(grid)
         .children(below)

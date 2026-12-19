@@ -849,7 +849,7 @@ pub(super) fn drawing_toolbar(
         .top_0()
         .bottom_0()
         .left_0()
-        .w(px(chart_chrome::CHART_CHROME_HEIGHT))
+        .w(px(terminal_chrome::PANEL_SIDEBAR_WIDTH))
         .flex()
         .flex_col()
         .items_center()
@@ -1188,7 +1188,7 @@ where
 /// The default spot beside the drawing sidebar and below the chart header.
 pub(super) fn drawing_favorites_default_origin(chart_top: f32) -> gpui::Point<Pixels> {
     point(
-        px(chart_chrome::CHART_CHROME_HEIGHT + FLOATING_TOOLBAR_DEFAULT_INSET),
+        px(terminal_chrome::PANEL_SIDEBAR_WIDTH + FLOATING_TOOLBAR_DEFAULT_INSET),
         px(chart_top + FLOATING_TOOLBAR_DEFAULT_INSET),
     )
 }
