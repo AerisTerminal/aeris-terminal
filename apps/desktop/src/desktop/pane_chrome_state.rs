@@ -188,9 +188,11 @@ pub(super) struct PaneChromeState {
     selection: usize,
     timeframe_flyout: Option<TimeframeFlyout>,
     /// Advances whenever the pointer re-enters the timeframe menu, cancelling a pending close.
-    timeframe_flyout_close_token: u64,
+    timeframe_flyout_timer_token: u64,
     /// The timeframe menu and flyout regions the pointer is inside.
     timeframe_hover_regions: u32,
+    timeframe_origin: Option<gpui::Point<Pixels>>,
+    timeframe_target: Option<Bounds<Pixels>>,
     trigger_bounds: TriggerBounds,
     /// The Accounts panel section shown when it opens; kept across openings.
     accounts_tab: AccountsTab,
@@ -371,6 +373,40 @@ impl PaneChromeState {
             .is_some_and(|flyout| flyout.navigation == MenuNavigation::Keyboard)
     }
 
+    pub(super) fn record_timeframe_origin(
+        &mut self,
+        group: TimeframeMenuGroup,
+        position: gpui::Point<Pixels>,
+    ) {
+        if self.timeframe_flyout() == Some(group) {
+            self.timeframe_origin = Some(position);
+        }
+    }
+
+    pub(super) fn record_timeframe_target(
+        &mut self,
+        group: TimeframeMenuGroup,
+        bounds: Bounds<Pixels>,
+    ) {
+        if self.timeframe_flyout() == Some(group) {
+            self.timeframe_target = Some(bounds);
+        }
+    }
+
+    pub(super) fn defer_timeframe_switch(&self, position: gpui::Point<Pixels>) -> Option<u64> {
+        let origin = self.timeframe_origin?;
+        let target = self.timeframe_target?;
+        if position.x <= origin.x || position.x >= target.left() {
+            return None;
+        }
+        // Intersect the pointer ray with the flyout's near edge.
+        let ratio = f32::from(target.left() - origin.x) / f32::from(position.x - origin.x);
+        let y = origin.y + (position.y - origin.y) * ratio;
+        (target.top()..=target.bottom())
+            .contains(&y)
+            .then_some(self.timeframe_flyout_timer_token)
+    }
+
     /// Shows `group`'s flyout and cancels any pending flyout close.
     pub(super) fn show_timeframe_flyout(
         &mut self,
@@ -387,6 +423,10 @@ impl PaneChromeState {
             Some(current) if current.group == group => TimeframeFlyoutChange::Navigation,
             _ => TimeframeFlyoutChange::Opened,
         };
+        if change == TimeframeFlyoutChange::Opened {
+            self.timeframe_origin = None;
+            self.timeframe_target = None;
+        }
         self.timeframe_flyout = Some(flyout);
         change
     }
@@ -404,18 +444,21 @@ impl PaneChromeState {
 
     /// Closes the flyout, returning the group it showed.
     pub(super) fn close_timeframe_flyout(&mut self) -> Option<TimeframeMenuGroup> {
-        let flyout = self.timeframe_flyout.take()?;
-        self.timeframe_hover_regions = 0;
+        let flyout = self.timeframe_flyout?;
+        self.reset_timeframe_flyout();
         Some(flyout.group)
     }
 
     pub(super) const fn reset_timeframe_flyout(&mut self) {
+        self.retain_timeframe_flyout();
+        self.timeframe_origin = None;
+        self.timeframe_target = None;
         self.timeframe_flyout = None;
         self.timeframe_hover_regions = 0;
     }
 
     const fn retain_timeframe_flyout(&mut self) {
-        self.timeframe_flyout_close_token = self.timeframe_flyout_close_token.saturating_add(1);
+        self.timeframe_flyout_timer_token = self.timeframe_flyout_timer_token.saturating_add(1);
     }
 
     pub(super) const fn enter_timeframe_menu_region(&mut self) {
@@ -435,12 +478,12 @@ impl PaneChromeState {
     /// Returns the token a delayed flyout close must still hold when its timer fires.
     pub(super) const fn arm_timeframe_flyout_close(&mut self) -> u64 {
         self.retain_timeframe_flyout();
-        self.timeframe_flyout_close_token
+        self.timeframe_flyout_timer_token
     }
 
-    pub(super) fn timeframe_flyout_close_due(&self, token: u64) -> bool {
+    pub(super) fn timeframe_flyout_timer_due(&self, token: u64) -> bool {
         self.overlay() == Some(ChromeOverlay::Timeframe)
-            && self.timeframe_flyout_close_token == token
+            && self.timeframe_flyout_timer_token == token
     }
 
     pub(super) const fn trigger_bounds(&self, trigger: ChromeTrigger) -> Option<Bounds<Pixels>> {
@@ -697,6 +740,33 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_timeframe_motion_keeps_minutes_until_the_pointer_enters_five_minutes() {
+        use TimeframeMenuGroup::{Hours, Minutes};
+        let mut chrome = opened(ChromeOverlay::Timeframe);
+        chrome.show_timeframe_flyout(Minutes, false);
+        chrome.record_timeframe_target(
+            Minutes,
+            Bounds::new(point(px(200.), px(40.)), size(px(140.), px(240.))),
+        );
+        chrome.record_timeframe_origin(Minutes, point(px(100.), px(50.)));
+        let enter_hours = |chrome: &mut PaneChromeState, x| {
+            chrome.enter_timeframe_menu_region();
+            let delay = chrome.defer_timeframe_switch(point(px(x), px(75.)));
+            if delay.is_none() {
+                chrome.show_timeframe_flyout(Hours, false);
+            }
+            delay
+        };
+        let delay = enter_hours(&mut chrome, 150.);
+        assert_eq!(chrome.timeframe_flyout(), Some(Minutes));
+        chrome.enter_timeframe_menu_region(); // Enter the 5 Minutes row before expiry.
+        assert!(delay.is_some_and(|token| !chrome.timeframe_flyout_timer_due(token)));
+        assert_eq!(chrome.timeframe_flyout(), Some(Minutes));
+        assert_eq!(enter_hours(&mut chrome, 100.), None);
+        assert_eq!(chrome.timeframe_flyout(), Some(Hours));
+    }
+
+    #[test]
     fn showing_a_timeframe_flyout_reports_what_changed() {
         let mut chrome = opened(ChromeOverlay::Timeframe);
         assert_eq!(
@@ -759,15 +829,15 @@ mod tests {
         assert!(!chrome.leave_timeframe_menu_region());
         assert!(chrome.leave_timeframe_menu_region());
         let token = chrome.arm_timeframe_flyout_close();
-        assert!(chrome.timeframe_flyout_close_due(token));
+        assert!(chrome.timeframe_flyout_timer_due(token));
         chrome.enter_timeframe_menu_region();
         assert!(
-            !chrome.timeframe_flyout_close_due(token),
+            !chrome.timeframe_flyout_timer_due(token),
             "re-entering the menu cancels the pending close"
         );
         let token = chrome.arm_timeframe_flyout_close();
         chrome.dismiss();
-        assert!(!chrome.timeframe_flyout_close_due(token));
+        assert!(!chrome.timeframe_flyout_timer_due(token));
     }
 
     #[test]

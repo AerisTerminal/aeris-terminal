@@ -919,19 +919,27 @@ impl WorkspaceSurface {
         }
     }
 
-    fn arm_timeframe_flyout_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let token = self.chrome.arm_timeframe_flyout_close();
+    pub(super) fn schedule_timeframe_flyout(
+        token: u64,
+        group: Option<TimeframeMenuGroup>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delay = if group.is_some() { 225 } else { 120 };
         cx.spawn_in(window, async move |app, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(120))
+                .timer(Duration::from_millis(delay))
                 .await;
             if let Err(error) = app.update_in(cx, |app, _, app_cx| {
-                if app.chrome.timeframe_flyout_close_due(token) {
-                    app.close_timeframe_flyout(app_cx);
+                if app.chrome.timeframe_flyout_timer_due(token) {
+                    match group {
+                        Some(group) => app.open_timeframe_group(group, false, app_cx),
+                        None => app.close_timeframe_flyout(app_cx),
+                    }
                 }
             }) && app.upgrade().is_some()
             {
-                diagnostic!("Live pane timeframe flyout close could not reach its window: {error}");
+                diagnostic!("Live pane timeframe flyout timer could not reach its window: {error}");
             }
         })
         .detach();
@@ -946,7 +954,8 @@ impl WorkspaceSurface {
         if hovered {
             self.chrome.enter_timeframe_menu_region();
         } else if self.chrome.leave_timeframe_menu_region() {
-            self.arm_timeframe_flyout_close(window, cx);
+            let token = self.chrome.arm_timeframe_flyout_close();
+            Self::schedule_timeframe_flyout(token, None, window, cx);
         }
     }
 

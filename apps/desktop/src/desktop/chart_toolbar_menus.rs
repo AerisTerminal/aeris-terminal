@@ -568,11 +568,20 @@ fn timeframe_flyout_host(
     theme: &AerisTheme,
 ) -> Stateful<Div> {
     let flyout_height = timeframe_flyout_height(flyout.intervals.len());
+    let owner = app.clone();
+    let group = flyout.group;
     let animation_origin = PopupAnimationOrigin::new(
         0.0,
         (CHART_CONTEXT_MENU_ROW_HEIGHT / 2.0 / flyout_height).clamp(0.0, 1.0),
     );
     div()
+        .on_children_prepainted(move |bounds, _, cx| {
+            if let Some(bounds) = bounds.first() {
+                owner.update(cx, |app, _| {
+                    app.chrome.record_timeframe_target(group, *bounds);
+                });
+            }
+        })
         .id("timeframe_overlay_flyout_host")
         .absolute()
         .left(px(TIMEFRAME_MENU_WIDTH + TIMEFRAME_FLYOUT_GAP))
@@ -956,7 +965,13 @@ pub(super) fn timeframe_group_row(
         hover_app.update(cx, |app, app_cx| {
             if *hovered {
                 app.hover_timeframe_menu_region(true, window, app_cx);
-                app.open_timeframe_group(group, false, app_cx);
+                let position = window.mouse_position();
+                if let Some(token) = app.chrome.defer_timeframe_switch(position) {
+                    WorkspaceSurface::schedule_timeframe_flyout(token, Some(group), window, app_cx);
+                } else {
+                    app.open_timeframe_group(group, false, app_cx);
+                    app.chrome.record_timeframe_origin(group, position);
+                }
             } else {
                 app.hover_timeframe_menu_region(false, window, app_cx);
             }
@@ -967,8 +982,14 @@ pub(super) fn timeframe_group_row(
             app.open_timeframe_group(group, false, app_cx);
         });
     });
+    let owner = app.clone();
     div()
         .id(("timeframe_overlay_group_host", group as u64))
+        .on_mouse_move(move |event, _, cx| {
+            owner.update(cx, |app, _| {
+                app.chrome.record_timeframe_origin(group, event.position);
+            });
+        })
         .w_full()
         .child(row)
 }
