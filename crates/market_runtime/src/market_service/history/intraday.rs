@@ -1,14 +1,14 @@
-//! One bounded base replay per Rithmic instrument and resolution family.
+//! One bounded base replay per opted-in instrument and resolution family.
 //! The coordinator still fences and publishes each original chart ticket.
 use super::{HistoryRequest, HistorySnapshot, MAXIMUM_HISTORY_BARS_PER_REQUEST, MarketBar};
-use crate::market_service::{FormingBar, calendar::MarketCalendarService};
+use crate::market_service::{FormingBar, ProviderCapabilities, calendar::MarketCalendarService};
 use aeris_market_data::BarPeriod;
 use std::sync::atomic::Ordering;
 
 const NS: i64 = 1_000_000_000;
 
 fn base_seconds(request: &HistoryRequest) -> Option<u32> {
-    if request.series.provider_id != "rithmic"
+    if !ProviderCapabilities::intraday(&request.series.provider_id).session_rollups
         || crate::market_service::calendar::source_kind_for(request.instrument.as_ref()?)
             == aeris_instruments::CalendarSourceKind::Unknown
     {

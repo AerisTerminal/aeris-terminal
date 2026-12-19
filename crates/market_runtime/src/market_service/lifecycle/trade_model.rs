@@ -3,8 +3,9 @@
 use super::super::InstallProviderInstrument;
 use super::super::realtime::enqueue_bar_transition;
 use super::super::{
-    BarPeriod, BarSeriesKey, FormingBar, LIVE_BUFFER_CAPACITY, LIVE_HANDOFF_HISTORY_BARS,
-    MarketBar, MarketTrade, ProviderGeneration, VecDeque, calendar, clock,
+    BarPeriod, BarSeriesKey, FormingBar, IntradayPolicy, LIVE_BUFFER_CAPACITY,
+    LIVE_HANDOFF_HISTORY_BARS, MarketBar, MarketTrade, ProviderCapabilities, ProviderGeneration,
+    VecDeque, calendar, clock,
 };
 use std::{sync::Arc, time::Instant};
 
@@ -25,6 +26,7 @@ pub(in crate::market_service) struct TradeModel {
     pub(in crate::market_service) series: BarSeriesKey,
     pub(in crate::market_service) generation: ProviderGeneration,
     cadence: TradeLiveCadence,
+    intraday: IntradayPolicy,
     calendar_stamp: calendar::CalendarBarStamp,
     pub(in crate::market_service) price_scale: u8,
     pub(in crate::market_service) quantity_scale: u8,
@@ -134,6 +136,7 @@ impl TradeModel {
             clock,
             calendar,
             series: series.clone(),
+            intraday: ProviderCapabilities::intraday(&series.provider_id),
             generation,
             cadence,
             calendar_stamp,
@@ -404,7 +407,7 @@ impl TradeModel {
 
     fn skipped_open_bucket(&self, at: i64, last: MarketBar, seconds: i64, live: bool) -> bool {
         use aeris_instruments::SessionPhase;
-        if !live || self.series.provider_id != "rithmic" || self.is_live_only() {
+        if !live || !self.intraday.covering_repair || self.is_live_only() {
             return false;
         }
         let width = seconds * 1_000_000_000;
@@ -440,7 +443,7 @@ impl TradeModel {
     }
 
     pub(in crate::market_service) fn supports_repair(&self) -> bool {
-        self.series.provider_id == "rithmic"
+        self.intraday.covering_repair
             && matches!(self.cadence, TradeLiveCadence::Fixed { .. })
             && !self.is_live_only()
     }
@@ -482,7 +485,7 @@ impl TradeModel {
         if exchange_nanos < last.exchange_timestamp_unix_nanos {
             return Ok(None);
         }
-        let start = if self.series.provider_id == "rithmic"
+        let start = if self.intraday.session_rollups
             && seconds < 86_400
             && self.calendar.source_kind(&self.series.instrument_id)
                 != aeris_instruments::CalendarSourceKind::Unknown
@@ -642,7 +645,7 @@ impl TradeModel {
         let open_nanos = match self.cadence {
             TradeLiveCadence::Fixed { seconds } => {
                 let width = seconds * 1_000_000_000;
-                if self.series.provider_id == "rithmic" && seconds < 86_400 {
+                if self.intraday.session_rollups && seconds < 86_400 {
                     self.calendar
                         .intraday_bucket(&self.series.instrument_id, exchange_nanos, width)
                         .0

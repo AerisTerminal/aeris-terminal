@@ -360,16 +360,20 @@ impl Coordinator<'_> {
                 && let Ok(elapsed) =
                     i64::try_from(now.saturating_duration_since(previous).as_nanos())
                 && wall.saturating_sub(then).abs_diff(elapsed) > 5_000_000_000
-                && let Some(generation) = self
-                    .engine
-                    .provider_status("rithmic")
-                    .and_then(|s| s.generation)
             {
-                self.recover_trade_sequence_gaps(
-                    "rithmic",
-                    generation.0.get(),
-                    "Wall clock diverged from monotonic time",
-                );
+                for provider in super::ProviderCapabilities::covering_repair_providers() {
+                    if let Some(generation) = self
+                        .engine
+                        .provider_status(provider)
+                        .and_then(|s| s.generation)
+                    {
+                        self.recover_trade_sequence_gaps(
+                            provider,
+                            generation.0.get(),
+                            "Wall clock diverged from monotonic time",
+                        );
+                    }
+                }
             }
         }
         if self.trading_feed.attached()

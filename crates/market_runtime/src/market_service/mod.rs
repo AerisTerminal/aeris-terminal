@@ -1096,6 +1096,39 @@ pub enum ProviderRecoveryPolicy {
     WorkerReconcilesDemand,
 }
 
+/// History workers and trade models share the series provider ID, even when
+/// detached from the coordinator's live provider registry.
+#[derive(Clone, Copy, Default)]
+struct IntradayPolicy {
+    /// Recover missing trades and clock discontinuities from covering history.
+    covering_repair: bool,
+    /// Anchor both live buckets and canonical history rollups to the session.
+    session_rollups: bool,
+}
+
+impl ProviderCapabilities {
+    const INTRADAY_POLICIES: &[(&'static str, IntradayPolicy)] = &[(
+        "rithmic",
+        IntradayPolicy {
+            covering_repair: true,
+            session_rollups: true,
+        },
+    )];
+
+    fn intraday(provider: &str) -> IntradayPolicy {
+        Self::INTRADAY_POLICIES
+            .iter()
+            .find_map(|&(id, policy)| (id == provider).then_some(policy))
+            .unwrap_or_default()
+    }
+
+    fn covering_repair_providers() -> impl Iterator<Item = &'static str> {
+        Self::INTRADAY_POLICIES
+            .iter()
+            .filter_map(|&(id, policy)| policy.covering_repair.then_some(id))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AlertDemandUpdate {
     Immediate,
