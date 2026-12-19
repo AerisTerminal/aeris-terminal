@@ -755,8 +755,15 @@ impl WorkspaceSurface {
             cx,
         );
         let order_queues_offered = super::provider_order_queues_available(startup_state.provider);
-        let order_book = cx.new(move |cx| {
-            let mut order_book = ReadOnlyOrderBookView::new(&theme);
+        let pane = cx.entity();
+        let order_book = cx.new(move |cx: &mut Context<ReadOnlyOrderBookView>| {
+            let mut order_book = ReadOnlyOrderBookView::new(&theme)
+                .with_recording_provider(aeris_market_runtime::is_recording_replay_provider);
+            cx.observe(&pane, |book, pane, cx| {
+                let pane = pane.read(cx);
+                book.set_chart_replay(pane.bar_replay_on(cx), pane.recording_replay_on(), cx);
+            })
+            .detach();
             order_book.set_order_queues_offered(order_queues_offered, cx);
             order_book
         });

@@ -1120,6 +1120,53 @@ fn start_bar_replay_after(harness: &PaneHarness, bars: usize, cx: &mut VisualTes
     state.clock_micros.expect("replay clock")
 }
 
+#[gpui::test]
+fn pane_harness_replay_refuses_injected_ladder_click_and_drop(cx: &mut TestAppContext) {
+    let _cleanup = crate::desktop::tests::WindowCleanup(cx.clone());
+    let (mut harness, cx) = PaneHarness::open(cx);
+    harness.publish_snapshot(120, cx);
+    start_bar_replay_after(&harness, 1, cx);
+    let (book, feedback) = cx.read(|cx| {
+        let pane = harness.pane.read(cx);
+        (
+            pane.order_book.clone(),
+            pane.lifecycle.trading_feedback().clone(),
+        )
+    });
+    for recording in [false, true] {
+        let expected = if recording {
+            harness.pane.update(cx, |pane, cx| {
+                pane.run_bar_replay(aeris_chart_integration::ChartReplayCommand::Exit, cx);
+                install_recording_without_prior_instrument(pane);
+            });
+            tr!(panels::RECORDING_REPLAY_NO_TRADING)
+        } else {
+            tr!(panels::REPLAY_BOOK_LIVE)
+        };
+        // Bypass the disabled rows to exercise the desktop dispatch fences themselves.
+        for drop_order in [false, true] {
+            book.update(cx, |_, cx| {
+                let side = OrderBookLevelSide::Bid;
+                if drop_order {
+                    cx.emit(OrderBookLevelDrop {
+                        source_price: 100,
+                        target_price: 101,
+                        source_side: side,
+                        target_side: side,
+                    });
+                } else {
+                    cx.emit(OrderBookLevelClick { price: 100, side });
+                }
+            });
+            cx.run_until_parked();
+            let results = feedback.take_request_results();
+            assert_eq!(results.len(), 1);
+            assert!(results[0].2.is_error);
+            assert_eq!(results[0].2.message, expected);
+        }
+    }
+}
+
 /// A timeframe switch carries the replay to the rebuilt chart at the same moment instead of
 /// showing all data again.
 #[gpui::test]
